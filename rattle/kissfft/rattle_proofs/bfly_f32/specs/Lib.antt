@@ -1,0 +1,102 @@
+-- Formal IEEE-754 binary32 specifications for KissFFT mixed-radix butterflies.
+-- Exact binary32 rounding with no FMA contraction (Regime B).
+
+from Prim.Native.Nat use ℕ
+from RattleIeee.Arithmetic use add, mul, sub
+pub from Rattle.dsp_core.specs use cmul32
+pub from RattleIeee.Float use Float, Format, binary32, canonicalize, neg
+from std.Bool use Bool, cond
+from std.Path use ◌≡◌
+
+abbrev pub cadd32 : Float → Float → Float → Float → Float × Float
+cadd32 ar ai br bi = (add binary32 ar br, add binary32 ai bi)
+
+abbrev pub csub32 : Float → Float → Float → Float → Float × Float
+csub32 ar ai br bi = (sub binary32 ar br, sub binary32 ai bi)
+
+abbrev pub bfly2_step32 :
+    (f0r f0i f1r f1i twr twi : Float) → Float × Float × Float × Float
+bfly2_step32 f0r f0i f1r f1i twr twi =
+    let t = cmul32 f1r f1i twr twi in
+    ( add binary32 f0r t.0
+    , add binary32 f0i t.1
+    , sub binary32 f0r t.0
+    , sub binary32 f0i t.1
+    )
+
+abbrev pub bfly3_step32 :
+    (f0r f0i f1r f1i f2r f2i tw1r tw1i tw2r tw2i epi3i half : Float)
+    → Float × Float × Float × Float × Float × Float
+bfly3_step32 f0r f0i f1r f1i f2r f2i tw1r tw1i tw2r tw2i epi3i half =
+    let s1 = cmul32 f1r f1i tw1r tw1i in
+    let s2 = cmul32 f2r f2i tw2r tw2i in
+    let s3 = cadd32 s1.0 s1.1 s2.0 s2.1 in
+    let s0raw = csub32 s1.0 s1.1 s2.0 s2.1 in
+    let fmr = sub binary32 f0r (mul binary32 s3.0 half) in
+    let fmi = sub binary32 f0i (mul binary32 s3.1 half) in
+    let s0r = mul binary32 s0raw.0 epi3i in
+    let s0i = mul binary32 s0raw.1 epi3i in
+    ( add binary32 f0r s3.0
+    , add binary32 f0i s3.1
+    , sub binary32 fmr s0i
+    , add binary32 fmi s0r
+    , add binary32 fmr s0i
+    , sub binary32 fmi s0r
+    )
+
+abbrev pub bfly4_step32 :
+    (f0r f0i f1r f1i f2r f2i f3r f3i tw1r tw1i tw2r tw2i tw3r tw3i : Float)
+    → Bool
+    → Float × Float × Float × Float × Float × Float × Float × Float
+bfly4_step32 f0r f0i f1r f1i f2r f2i f3r f3i tw1r tw1i tw2r tw2i tw3r tw3i inverse =
+    let s0 = cmul32 f1r f1i tw1r tw1i in
+    let s1 = cmul32 f2r f2i tw2r tw2i in
+    let s2 = cmul32 f3r f3i tw3r tw3i in
+    let s5 = csub32 f0r f0i s1.0 s1.1 in
+    let fp = cadd32 f0r f0i s1.0 s1.1 in
+    let s3 = cadd32 s0.0 s0.1 s2.0 s2.1 in
+    let s4 = csub32 s0.0 s0.1 s2.0 s2.1 in
+    let out0r = add binary32 fp.0 s3.0 in
+    let out0i = add binary32 fp.1 s3.1 in
+    let out2r = sub binary32 fp.0 s3.0 in
+    let out2i = sub binary32 fp.1 s3.1 in
+    let out1r = cond inverse (sub binary32 s5.0 s4.1) (add binary32 s5.0 s4.1) in
+    let out1i = cond inverse (add binary32 s5.1 s4.0) (sub binary32 s5.1 s4.0) in
+    let out3r = cond inverse (add binary32 s5.0 s4.1) (sub binary32 s5.0 s4.1) in
+    let out3i = cond inverse (sub binary32 s5.1 s4.0) (add binary32 s5.1 s4.0) in
+    (out0r, out0i, out1r, out1i, out2r, out2i, out3r, out3i)
+
+abbrev pub bfly5_step32 :
+    (f0r f0i f1r f1i f2r f2i f3r f3i f4r f4i
+     tw1r tw1i tw2r tw2i tw3r tw3i tw4r tw4i yar yai ybr ybi : Float)
+    → Float × Float × Float × Float × Float × Float × Float × Float × Float × Float
+bfly5_step32 f0r f0i f1r f1i f2r f2i f3r f3i f4r f4i tw1r tw1i tw2r tw2i tw3r tw3i tw4r tw4i yar yai ybr ybi =
+    let s1 = cmul32 f1r f1i tw1r tw1i in
+    let s2 = cmul32 f2r f2i tw2r tw2i in
+    let s3 = cmul32 f3r f3i tw3r tw3i in
+    let s4 = cmul32 f4r f4i tw4r tw4i in
+    let s7 = cadd32 s1.0 s1.1 s4.0 s4.1 in
+    let s10 = csub32 s1.0 s1.1 s4.0 s4.1 in
+    let s8 = cadd32 s2.0 s2.1 s3.0 s3.1 in
+    let s9 = csub32 s2.0 s2.1 s3.0 s3.1 in
+    let out0r = add binary32 f0r (add binary32 s7.0 s8.0) in
+    let out0i = add binary32 f0i (add binary32 s7.1 s8.1) in
+    let s5r = add binary32 (add binary32 f0r (mul binary32 s7.0 yar)) (mul binary32 s8.0 ybr) in
+    let s5i = add binary32 (add binary32 f0i (mul binary32 s7.1 yar)) (mul binary32 s8.1 ybr) in
+    let s6r = add binary32 (mul binary32 s10.1 yai) (mul binary32 s9.1 ybi) in
+    let s6i = sub binary32 (neg (mul binary32 s10.0 yai)) (mul binary32 s9.0 ybi) in
+    let s11r = add binary32 (add binary32 f0r (mul binary32 s7.0 ybr)) (mul binary32 s8.0 yar) in
+    let s11i = add binary32 (add binary32 f0i (mul binary32 s7.1 ybr)) (mul binary32 s8.1 yar) in
+    let s12r = add binary32 (neg (mul binary32 s10.1 ybi)) (mul binary32 s9.1 yai) in
+    let s12i = sub binary32 (mul binary32 s10.0 ybi) (mul binary32 s9.0 yai) in
+    ( out0r
+    , out0i
+    , sub binary32 s5r s6r
+    , sub binary32 s5i s6i
+    , add binary32 s11r s12r
+    , add binary32 s11i s12i
+    , sub binary32 s11r s12r
+    , sub binary32 s11i s12i
+    , add binary32 s5r s6r
+    , add binary32 s5i s6i
+    )

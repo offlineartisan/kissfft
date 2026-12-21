@@ -1,0 +1,26 @@
+{
+  "slug": "kissfft",
+  "upstream_repo": "https://github.com/mborgerding/kissfft",
+  "upstream_commit": "de93ec32a1bed6360d6c37a71bea4d984394bb42",
+  "license": "BSD-3-Clause",
+  "contract": {
+    "regime_f32": "Regime B (0 ULP exact IEEE-754 f32 matching kiss_fft.c compiled with gcc -O2 -fno-fast-math, or <= 1e-5 where libc cos/sin twiddles differ on trig init; exact 0 ULP when fed identical twiddle tables)",
+    "regime_q15": "Regime A (0 LSB exact int16_t matching kiss_fft.c -DFIXED_POINT=16)"
+  },
+  "cases": [
+    {"name": "cpx_pow2_256_fwd", "kind": "complex_f32", "n": 256, "inverse": false},
+    {"name": "cpx_pow2_256_inv", "kind": "complex_f32", "n": 256, "inverse": true},
+    {"name": "cpx_mixed_360_fwd", "kind": "complex_f32", "n": 360, "inverse": false},
+    {"name": "cpx_mixed_360_inv", "kind": "complex_f32", "n": 360, "inverse": true},
+    {"name": "cpx_generic_210_fwd", "kind": "complex_f32", "n": 210, "inverse": false},
+    {"name": "cpx_impulse_120", "kind": "complex_f32", "n": 120, "inverse": false},
+    {"name": "cpx_silence_120", "kind": "complex_f32", "n": 120, "inverse": false},
+    {"name": "cpx_extreme_120", "kind": "complex_f32", "n": 120, "inverse": false},
+    {"name": "real_256", "kind": "real_f32", "n": 256, "nfreq": 129},
+    {"name": "real_360", "kind": "real_f32", "n": 360, "nfreq": 181},
+    {"name": "cpx_2d_16x24", "kind": "complex_2d_f32", "dims": [16, 24]},
+    {"name": "cpx_batch_64x1024", "kind": "complex_batch_f32", "frames": 64, "n": 1024, "inverse": false},
+    {"name": "q15_pow2_256_fwd", "kind": "complex_q15", "n": 256, "inverse": false},
+    {"name": "q15_mixed_360_fwd", "kind": "complex_q15", "n": 360, "inverse": false}
+  ]
+}

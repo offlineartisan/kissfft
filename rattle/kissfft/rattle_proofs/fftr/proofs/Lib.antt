@@ -1,0 +1,14 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+use Rattle.kissfft_fftr.crate.needs
+from RattleIeee.Arithmetic use add, mul, sub
+from RattleIeee.Float use Float, Format, binary32, canonicalize, neg
+from RattleSep.Proofs.Floats use rounded_same
+from std.Path use ◌≡◌
+
+from Rattle.dsp_core.specs.Lemmas.Canon use
+    add-canon-l, add-canon-r, mul-canon-l, mul-canon-r, sub-canon-l, sub-canon-r
+
+pub ruleset default_tactic = (auto, add-canon-l, add-canon-r, sub-canon-l, sub-canon-r, mul-canon-l, mul-canon-r)

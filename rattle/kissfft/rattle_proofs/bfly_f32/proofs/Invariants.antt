@@ -1,0 +1,56 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌≤◌
+from Rattle.kissfft_bfly_f32.crate.given use
+    bfly2-given, bfly3-given, bfly4-given, bfly5-given, bfly_generic-given
+from native.List use length
+from std.Path use ◌≡◌
+
+abbrev pub bfly2 {𝓁} : bfly2-given {𝓁, _}
+bfly2 = record {
+  loop-k = λ now. (now.k ≤ now.m) × (length now.fout.old ≡ length now.args.fout.old);
+  loop-k-measure = λ now. now.m - now.k;
+}
+
+abbrev pub bfly3 {𝓁} : bfly3-given {𝓁, _}
+bfly3 = record {
+  loop-k = λ now. (now.k ≤ now.m) × (length now.fout.old ≡ length now.args.fout.old);
+  loop-k-measure = λ now. now.m - now.k;
+}
+
+abbrev pub bfly4 {𝓁} : bfly4-given {𝓁, _}
+bfly4 = record {
+  loop-k = λ now. (now.k ≤ now.m) × (length now.fout.old ≡ length now.args.fout.old);
+  loop-k-measure = λ now. now.m - now.k;
+}
+
+abbrev pub bfly5 {𝓁} : bfly5-given {𝓁, _}
+bfly5 = record {
+  loop-u = λ now. (now.u ≤ now.m) × (length now.fout.old ≡ length now.args.fout.old);
+  loop-u-measure = λ now. now.m - now.u;
+}
+
+abbrev pub bfly_generic {𝓁} : bfly_generic-given {𝓁, _}
+bfly_generic = record {
+  loop-u = λ now.
+      (now.u ≤ now.m)
+      × (length now.fout.old ≡ length now.args.fout.old)
+      × (length now.scratch.old ≡ length now.args.scratch.old);
+  loop-u-measure = λ now. now.m - now.u;
+  loop-q1 = λ now.
+      (now.q1 ≤ now.p)
+      × (length now.fout.old ≡ length now.args.fout.old)
+      × (length now.scratch.old ≡ length now.args.scratch.old);
+  loop-q1-measure = λ now. now.p - now.q1;
+  loop-q1-2 = λ now.
+      (now.q1 ≤ now.p)
+      × (length now.fout.old ≡ length now.args.fout.old)
+      × (length now.scratch.old ≡ length now.args.scratch.old);
+  loop-q1-2-measure = λ now. now.p - now.q1;
+  loop-q = λ now.
+      (now.q ≤ now.p)
+      × (length now.fout.old ≡ length now.args.fout.old)
+      × (length now.scratch.old ≡ length now.args.scratch.old);
+  loop-q-measure = λ now. now.p - now.q;
+}

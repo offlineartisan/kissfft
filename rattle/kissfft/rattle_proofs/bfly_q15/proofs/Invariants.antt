@@ -1,0 +1,56 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌≤◌
+from Rattle.kissfft_bfly_q15.crate.given use
+    bfly2_q15-given, bfly3_q15-given, bfly4_q15-given, bfly5_q15-given, bfly_generic_q15-given
+from native.List use length
+from std.Path use ◌≡◌
+
+abbrev pub bfly2_q15 {𝓁} : bfly2_q15-given {𝓁, _}
+bfly2_q15 = record {
+  loop-k = λ now. (now.k ≤ now.m) × (length now.fout.old ≡ length now.args.fout.old);
+  loop-k-measure = λ now. now.m - now.k;
+}
+
+abbrev pub bfly3_q15 {𝓁} : bfly3_q15-given {𝓁, _}
+bfly3_q15 = record {
+  loop-k = λ now. (now.k ≤ now.m) × (length now.fout.old ≡ length now.args.fout.old);
+  loop-k-measure = λ now. now.m - now.k;
+}
+
+abbrev pub bfly4_q15 {𝓁} : bfly4_q15-given {𝓁, _}
+bfly4_q15 = record {
+  loop-k = λ now. (now.k ≤ now.m) × (length now.fout.old ≡ length now.args.fout.old);
+  loop-k-measure = λ now. now.m - now.k;
+}
+
+abbrev pub bfly5_q15 {𝓁} : bfly5_q15-given {𝓁, _}
+bfly5_q15 = record {
+  loop-u = λ now. (now.u ≤ now.m) × (length now.fout.old ≡ length now.args.fout.old);
+  loop-u-measure = λ now. now.m - now.u;
+}
+
+abbrev pub bfly_generic_q15 {𝓁} : bfly_generic_q15-given {𝓁, _}
+bfly_generic_q15 = record {
+  loop-u = λ now.
+      (now.u ≤ now.m)
+      × (length now.fout.old ≡ length now.args.fout.old)
+      × (length now.scratch.old ≡ length now.args.scratch.old);
+  loop-u-measure = λ now. now.m - now.u;
+  loop-q1 = λ now.
+      (now.q1 ≤ now.p)
+      × (length now.fout.old ≡ length now.args.fout.old)
+      × (length now.scratch.old ≡ length now.args.scratch.old);
+  loop-q1-measure = λ now. now.p - now.q1;
+  loop-q1-2 = λ now.
+      (now.q1 ≤ now.p)
+      × (length now.fout.old ≡ length now.args.fout.old)
+      × (length now.scratch.old ≡ length now.args.scratch.old);
+  loop-q1-2-measure = λ now. now.p - now.q1;
+  loop-q = λ now.
+      (now.q ≤ now.p)
+      × (length now.fout.old ≡ length now.args.fout.old)
+      × (length now.scratch.old ≡ length now.args.scratch.old);
+  loop-q-measure = λ now. now.p - now.q;
+}

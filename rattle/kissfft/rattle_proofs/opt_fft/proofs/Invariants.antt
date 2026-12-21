@@ -1,0 +1,273 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.kissfft_opt_fft.crate.given use
+    fft_f32_with_scratch-given, opt_fft_2d_f32-given, opt_fft_f32_batch-given,
+    opt_fft_q15-given, opt_fftr_forward-given, opt_fftr_inverse-given,
+    run_stages_f32-given, stage_bfly2_q15_split-given, stage_bfly2_split-given,
+    stage_bfly3_q15_split-given, stage_bfly3_split-given,
+    stage_bfly4_q15_split-given, stage_bfly4_split-given,
+    stage_bfly5_q15_split-given, stage_bfly5_split-given,
+    stage_bfly_generic_split-given
+from native.List use length
+from std.Path use ◌≡◌
+
+abbrev pub stage_bfly2_split {𝓁} : stage_bfly2_split-given {𝓁, _}
+stage_bfly2_split = record {
+  loop-base = λ now. (now.base ≤ now.n) × (length now.re.old ≡ now.n) × (length now.im.old ≡ now.n);
+  loop-base-measure = λ now. now.n - now.base;
+  loop-base-then-n-ge16 = λ now. (now.base ≤ now.n) × (length now.re.old ≡ now.n) × (length now.im.old ≡ now.n);
+  loop-base-then-n-ge16-measure = λ now. now.n - now.base;
+  loop-base-2 = λ now. (now.base ≤ now.n) × (length now.re.old ≡ now.n) × (length now.im.old ≡ now.n);
+  loop-base-2-measure = λ now. now.n - now.base;
+  loop-k = λ now.
+      (now.k ≤ now.m)
+      × (length now.r0.old ≡ now.m) × (length now.i0.old ≡ now.m)
+      × (length now.r1.old ≡ now.m) × (length now.i1.old ≡ now.m);
+  loop-k-measure = λ now. now.m - now.k;
+  loop-k-2 = λ now.
+      (now.k ≤ now.m)
+      × (length now.r0.old ≡ now.m) × (length now.i0.old ≡ now.m)
+      × (length now.r1.old ≡ now.m) × (length now.i1.old ≡ now.m);
+  loop-k-2-measure = λ now. now.m - now.k;
+}
+
+abbrev pub stage_bfly3_split {𝓁} : stage_bfly3_split-given {𝓁, _}
+stage_bfly3_split = record {
+  loop-base = λ now. (now.base ≤ now.n) × (length now.re.old ≡ now.n) × (length now.im.old ≡ now.n);
+  loop-base-measure = λ now. now.n - now.base;
+  loop-k = λ now.
+      (now.k ≤ now.m)
+      × (length now.r0.old ≡ now.m) × (length now.i0.old ≡ now.m)
+      × (length now.r1.old ≡ now.m) × (length now.i1.old ≡ now.m)
+      × (length now.r2.old ≡ now.m) × (length now.i2.old ≡ now.m);
+  loop-k-measure = λ now. now.m - now.k;
+  loop-k-2 = λ now.
+      (now.k ≤ now.m)
+      × (length now.r0.old ≡ now.m) × (length now.i0.old ≡ now.m)
+      × (length now.r1.old ≡ now.m) × (length now.i1.old ≡ now.m)
+      × (length now.r2.old ≡ now.m) × (length now.i2.old ≡ now.m);
+  loop-k-2-measure = λ now. now.m - now.k;
+}
+
+abbrev pub stage_bfly4_split {𝓁} : stage_bfly4_split-given {𝓁, _}
+stage_bfly4_split = record {
+  loop-base = λ now. (now.base ≤ now.n) × (length now.re.old ≡ now.n) × (length now.im.old ≡ now.n);
+  loop-base-measure = λ now. now.n - now.base;
+  loop-base-then-n-ge32 = λ now. (now.base ≤ now.n) × (length now.re.old ≡ now.n) × (length now.im.old ≡ now.n);
+  loop-base-then-n-ge32-measure = λ now. now.n - now.base;
+  loop-base-then-m-eq4 = λ now. (now.base ≤ now.n) × (length now.re.old ≡ now.n) × (length now.im.old ≡ now.n);
+  loop-base-then-m-eq4-measure = λ now. now.n - now.base;
+  loop-base-2 = λ now. (now.base ≤ now.n) × (length now.re.old ≡ now.n) × (length now.im.old ≡ now.n);
+  loop-base-2-measure = λ now. now.n - now.base;
+  loop-k = λ now.
+      (now.k ≤ now.m)
+      × (length now.rb.old ≡ now.step) × (length now.ib.old ≡ now.step);
+  loop-k-measure = λ now. now.m - now.k;
+  loop-k-2 = λ now.
+      (now.k ≤ now.m)
+      × (length now.rb.old ≡ now.step) × (length now.ib.old ≡ now.step);
+  loop-k-2-measure = λ now. now.m - now.k;
+}
+
+abbrev pub stage_bfly5_split {𝓁} : stage_bfly5_split-given {𝓁, _}
+stage_bfly5_split = record {
+  loop-base = λ now. (now.base ≤ now.n) × (length now.re.old ≡ now.n) × (length now.im.old ≡ now.n);
+  loop-base-measure = λ now. now.n - now.base;
+  loop-k = λ now.
+      (now.k ≤ now.m)
+      × (length now.r0.old ≡ now.m) × (length now.i0.old ≡ now.m)
+      × (length now.r1.old ≡ now.m) × (length now.i1.old ≡ now.m)
+      × (length now.r2.old ≡ now.m) × (length now.i2.old ≡ now.m)
+      × (length now.r3.old ≡ now.m) × (length now.i3.old ≡ now.m)
+      × (length now.r4.old ≡ now.m) × (length now.i4.old ≡ now.m);
+  loop-k-measure = λ now. now.m - now.k;
+  loop-k-2 = λ now.
+      (now.k ≤ now.m)
+      × (length now.r0.old ≡ now.m) × (length now.i0.old ≡ now.m)
+      × (length now.r1.old ≡ now.m) × (length now.i1.old ≡ now.m)
+      × (length now.r2.old ≡ now.m) × (length now.i2.old ≡ now.m)
+      × (length now.r3.old ≡ now.m) × (length now.i3.old ≡ now.m)
+      × (length now.r4.old ≡ now.m) × (length now.i4.old ≡ now.m);
+  loop-k-2-measure = λ now. now.m - now.k;
+}
+
+abbrev pub stage_bfly_generic_split {𝓁} : stage_bfly_generic_split-given {𝓁, _}
+stage_bfly_generic_split = record {
+  loop-base = λ now. (now.base ≤ now.n) × (length now.re.old ≡ now.n) × (length now.im.old ≡ now.n);
+  loop-base-measure = λ now. now.n - now.base;
+  loop-u = λ now. (now.u ≤ now.m) × (length now.re.old ≡ now.n) × (length now.im.old ≡ now.n);
+  loop-u-measure = λ now. now.m - now.u;
+  loop-q1 = λ now. (now.q1 ≤ now.p) × (length now.re.old ≡ now.n) × (length now.im.old ≡ now.n);
+  loop-q1-measure = λ now. now.p - now.q1;
+  loop-q1-2 = λ now. (now.q1 ≤ now.p) × (length now.re.old ≡ now.n) × (length now.im.old ≡ now.n);
+  loop-q1-2-measure = λ now. now.p - now.q1;
+  loop-q = λ now. (now.q ≤ now.p) × (length now.re.old ≡ now.n) × (length now.im.old ≡ now.n);
+  loop-q-measure = λ now. now.p - now.q;
+}
+
+abbrev pub run_stages_f32 {𝓁} : run_stages_f32-given {𝓁, _}
+run_stages_f32 = record {
+  loop-s = λ now. (now.s ≤ now.nstages) × (length now.re.old ≡ now.n) × (length now.im.old ≡ now.n);
+  loop-s-measure = λ now. now.nstages - now.s;
+}
+
+abbrev pub fft_f32_with_scratch {𝓁} : fft_f32_with_scratch-given {𝓁, _}
+fft_f32_with_scratch = record {
+  loop-i = λ now.
+      (now.i ≤ now.n)
+      × (length now.fout.old ≡ now.n) × (length now.re.old ≡ now.n) × (length now.im.old ≡ now.n);
+  loop-i-measure = λ now. now.n - now.i;
+  loop-k = λ now.
+      (now.k ≤ now.n)
+      × (length now.fout.old ≡ now.n) × (length now.re.old ≡ now.n) × (length now.im.old ≡ now.n);
+  loop-k-measure = λ now. now.n - now.k;
+}
+
+abbrev pub opt_fft_f32_batch {𝓁} : opt_fft_f32_batch-given {𝓁, _}
+opt_fft_f32_batch = record {
+  loop-f = λ now.
+      (now.f ≤ now.frames)
+      × (length now.fout.old ≡ length now.args.fout.old)
+      × (length now.re.old ≡ now.n) × (length now.im.old ≡ now.n);
+  loop-f-measure = λ now. now.frames - now.f;
+}
+
+abbrev pub opt_fftr_forward {𝓁} : opt_fftr_forward-given {𝓁, _}
+opt_fftr_forward = record {
+  loop-i = λ now.
+      (now.i ≤ now.ncfft)
+      × (length now.re.old ≡ now.ncfft) × (length now.im.old ≡ now.ncfft);
+  loop-i-measure = λ now. now.ncfft - now.i;
+  loop-k = λ now.
+      (1 ≤ now.k) × (now.k ≤ now.half + 1)
+      × (length now.freqdata.old ≡ length now.args.freqdata.old);
+  loop-k-measure = λ now. now.half + 1 - now.k;
+  loop-lane = λ now.
+      (now.lane ≤ 8)
+      × (length now.freqdata.old ≡ length now.args.freqdata.old);
+  loop-lane-measure = λ now. 8 - now.lane;
+  loop-k-2 = λ now.
+      (1 ≤ now.k) × (now.k ≤ now.half + 1)
+      × (length now.freqdata.old ≡ length now.args.freqdata.old);
+  loop-k-2-measure = λ now. now.half + 1 - now.k;
+}
+
+abbrev pub opt_fftr_inverse {𝓁} : opt_fftr_inverse-given {𝓁, _}
+opt_fftr_inverse = record {
+  loop-k = λ now.
+      (1 ≤ now.k) × (now.k ≤ now.half + 1)
+      × (length now.tmp_re.old ≡ now.ncfft) × (length now.tmp_im.old ≡ now.ncfft);
+  loop-k-measure = λ now. now.half + 1 - now.k;
+  loop-lane = λ now.
+      (now.lane ≤ 8)
+      × (length now.tmp_re.old ≡ now.ncfft) × (length now.tmp_im.old ≡ now.ncfft);
+  loop-lane-measure = λ now. 8 - now.lane;
+  loop-k-2 = λ now.
+      (1 ≤ now.k) × (now.k ≤ now.half + 1)
+      × (length now.tmp_re.old ≡ now.ncfft) × (length now.tmp_im.old ≡ now.ncfft);
+  loop-k-2-measure = λ now. now.half + 1 - now.k;
+  loop-i = λ now.
+      (now.i ≤ now.ncfft)
+      × (length now.re.old ≡ now.ncfft) × (length now.im.old ≡ now.ncfft);
+  loop-i-measure = λ now. now.ncfft - now.i;
+  loop-j = λ now.
+      (now.j ≤ now.ncfft)
+      × (length now.timedata.old ≡ length now.args.timedata.old);
+  loop-j-measure = λ now. now.ncfft - now.j;
+}
+
+abbrev pub opt_fft_2d_f32 {𝓁} : opt_fft_2d_f32-given {𝓁, _}
+opt_fft_2d_f32 = record {
+  loop-i = λ now.
+      (now.i ≤ now.d1)
+      × (length now.tmp.old ≡ now.dimprod)
+      × (length now.re0.old ≡ now.d0) × (length now.im0.old ≡ now.d0);
+  loop-i-measure = λ now. now.d1 - now.i;
+  loop-j = λ now.
+      (now.j ≤ now.d0)
+      × (length now.fout.old ≡ length now.args.fout.old)
+      × (length now.re1.old ≡ now.d1) × (length now.im1.old ≡ now.d1);
+  loop-j-measure = λ now. now.d0 - now.j;
+}
+
+abbrev pub stage_bfly2_q15_split {𝓁} : stage_bfly2_q15_split-given {𝓁, _}
+stage_bfly2_q15_split = record {
+  loop-base = λ now. (now.base ≤ now.n) × (length now.re.old ≡ now.n) × (length now.im.old ≡ now.n);
+  loop-base-measure = λ now. now.n - now.base;
+  loop-k = λ now.
+      (now.k ≤ now.m)
+      × (length now.r0.old ≡ now.m) × (length now.i0.old ≡ now.m)
+      × (length now.r1.old ≡ now.m) × (length now.i1.old ≡ now.m);
+  loop-k-measure = λ now. now.m - now.k;
+  loop-k-2 = λ now.
+      (now.k ≤ now.m)
+      × (length now.r0.old ≡ now.m) × (length now.i0.old ≡ now.m)
+      × (length now.r1.old ≡ now.m) × (length now.i1.old ≡ now.m);
+  loop-k-2-measure = λ now. now.m - now.k;
+}
+
+abbrev pub stage_bfly3_q15_split {𝓁} : stage_bfly3_q15_split-given {𝓁, _}
+stage_bfly3_q15_split = record {
+  loop-base = λ now. (now.base ≤ now.n) × (length now.re.old ≡ now.n) × (length now.im.old ≡ now.n);
+  loop-base-measure = λ now. now.n - now.base;
+  loop-k = λ now.
+      (now.k ≤ now.m)
+      × (length now.r0.old ≡ now.m) × (length now.i0.old ≡ now.m)
+      × (length now.r1.old ≡ now.m) × (length now.i1.old ≡ now.m)
+      × (length now.r2.old ≡ now.m) × (length now.i2.old ≡ now.m);
+  loop-k-measure = λ now. now.m - now.k;
+  loop-k-2 = λ now.
+      (now.k ≤ now.m)
+      × (length now.r0.old ≡ now.m) × (length now.i0.old ≡ now.m)
+      × (length now.r1.old ≡ now.m) × (length now.i1.old ≡ now.m)
+      × (length now.r2.old ≡ now.m) × (length now.i2.old ≡ now.m);
+  loop-k-2-measure = λ now. now.m - now.k;
+}
+
+abbrev pub stage_bfly4_q15_split {𝓁} : stage_bfly4_q15_split-given {𝓁, _}
+stage_bfly4_q15_split = record {
+  loop-base = λ now. (now.base ≤ now.n) × (length now.re.old ≡ now.n) × (length now.im.old ≡ now.n);
+  loop-base-measure = λ now. now.n - now.base;
+  loop-base-then-n-ge32 = λ now. (now.base ≤ now.n) × (length now.re.old ≡ now.n) × (length now.im.old ≡ now.n);
+  loop-base-then-n-ge32-measure = λ now. now.n - now.base;
+  loop-base-then-n-ge32-2 = λ now. (now.base ≤ now.n) × (length now.re.old ≡ now.n) × (length now.im.old ≡ now.n);
+  loop-base-then-n-ge32-2-measure = λ now. now.n - now.base;
+  loop-base-2 = λ now. (now.base ≤ now.n) × (length now.re.old ≡ now.n) × (length now.im.old ≡ now.n);
+  loop-base-2-measure = λ now. now.n - now.base;
+  loop-k = λ now.
+      (now.k ≤ now.m)
+      × (length now.rb.old ≡ now.step) × (length now.ib.old ≡ now.step);
+  loop-k-measure = λ now. now.m - now.k;
+  loop-k-2 = λ now.
+      (now.k ≤ now.m)
+      × (length now.rb.old ≡ now.step) × (length now.ib.old ≡ now.step);
+  loop-k-2-measure = λ now. now.m - now.k;
+}
+
+abbrev pub stage_bfly5_q15_split {𝓁} : stage_bfly5_q15_split-given {𝓁, _}
+stage_bfly5_q15_split = record {
+  loop-base = λ now. (now.base ≤ now.n) × (length now.re.old ≡ now.n) × (length now.im.old ≡ now.n);
+  loop-base-measure = λ now. now.n - now.base;
+  loop-k = λ now.
+      (now.k ≤ now.m)
+      × (length now.r0.old ≡ now.m) × (length now.i0.old ≡ now.m)
+      × (length now.r1.old ≡ now.m) × (length now.i1.old ≡ now.m)
+      × (length now.r2.old ≡ now.m) × (length now.i2.old ≡ now.m)
+      × (length now.r3.old ≡ now.m) × (length now.i3.old ≡ now.m)
+      × (length now.r4.old ≡ now.m) × (length now.i4.old ≡ now.m);
+  loop-k-measure = λ now. now.m - now.k;
+}
+
+abbrev pub opt_fft_q15 {𝓁} : opt_fft_q15-given {𝓁, _}
+opt_fft_q15 = record {
+  loop-i = λ now. (now.i ≤ now.n) × (length now.re.old ≡ now.n) × (length now.im.old ≡ now.n);
+  loop-i-measure = λ now. now.n - now.i;
+  loop-s = λ now. (now.s ≤ now.nstages) × (length now.re.old ≡ now.n) × (length now.im.old ≡ now.n);
+  loop-s-measure = λ now. now.nstages - now.s;
+  loop-k = λ now.
+      (now.k ≤ now.n)
+      × (length now.fout.old ≡ now.n) × (length now.re.old ≡ now.n) × (length now.im.old ≡ now.n);
+  loop-k-measure = λ now. now.n - now.k;
+}

@@ -1,0 +1,16 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "kissfft_bfly_f32",
+    deps = [
+        "//dsp_core",
+        "@rattle//library/std",
+    ],
+    visibility = ["//kissfft:__subpackages__"],
+)
+
+rattle_test(
+    name = "kissfft_bfly_f32_test",
+    size = "small",
+    crate = ":kissfft_bfly_f32",
+)

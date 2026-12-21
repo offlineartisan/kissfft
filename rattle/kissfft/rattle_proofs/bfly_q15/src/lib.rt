@@ -1,0 +1,504 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Proved fixed-point Q15 (`FIXED_POINT=16`, `i16`) complex butterflies matching
+//! `mborgerding/kissfft` under Regime A (0 LSB exact integer semantics).
+
+#[inline(always)]
+pub fn sround_q15(x: i32) -> i16
+    ensures { result ≡ specs.sround_q15 x }
+{
+    let rounded = x.wrapping_add(16384i32);
+    let shifted = rounded >> 15u64;
+    let low = (shifted.cast_unsigned() & 0xFFFFu32) as u16;
+    low.cast_signed()
+}
+
+#[inline(always)]
+pub fn smul_q15(a: i16, b: i16) -> i16
+    ensures { result ≡ specs.smul_q15 a b }
+{
+    sround_q15((a as i32).wrapping_mul(b as i32))
+}
+
+#[inline(always)]
+pub fn cmul_q15(ar: i16, ai: i16, br: i16, bi: i16) -> (i16, i16)
+    ensures { result ≡ specs.cmul_q15 ar ai br bi }
+{
+    let rr = (ar as i32).wrapping_mul(br as i32);
+    let ii = (ai as i32).wrapping_mul(bi as i32);
+    let ri = (ar as i32).wrapping_mul(bi as i32);
+    let ir = (ai as i32).wrapping_mul(br as i32);
+    (sround_q15(rr.wrapping_sub(ii)), sround_q15(ri.wrapping_add(ir)))
+}
+
+#[inline(always)]
+pub fn bfly2_step_q15(
+    f0r: i16,
+    f0i: i16,
+    f1r: i16,
+    f1i: i16,
+    twr: i16,
+    twi: i16,
+) -> (i16, i16, i16, i16)
+    ensures { result ≡ specs.bfly2_step_q15 f0r f0i f1r f1i twr twi }
+{
+    let s0r = smul_q15(f0r, 16383i16);
+    let s0i = smul_q15(f0i, 16383i16);
+    let s1r = smul_q15(f1r, 16383i16);
+    let s1i = smul_q15(f1i, 16383i16);
+    let (tr, ti) = cmul_q15(s1r, s1i, twr, twi);
+    (
+        s0r.wrapping_add(tr),
+        s0i.wrapping_add(ti),
+        s0r.wrapping_sub(tr),
+        s0i.wrapping_sub(ti),
+    )
+}
+
+#[inline(always)]
+pub fn bfly3_step_q15(
+    f0r: i16,
+    f0i: i16,
+    f1r: i16,
+    f1i: i16,
+    f2r: i16,
+    f2i: i16,
+    tw1r: i16,
+    tw1i: i16,
+    tw2r: i16,
+    tw2i: i16,
+    epi3i: i16,
+) -> (i16, i16, i16, i16, i16, i16)
+    ensures {
+        result ≡ specs.bfly3_step_q15 f0r f0i f1r f1i f2r f2i tw1r tw1i tw2r tw2i epi3i
+    }
+{
+    let d0r = smul_q15(f0r, 10922i16);
+    let d0i = smul_q15(f0i, 10922i16);
+    let d1r = smul_q15(f1r, 10922i16);
+    let d1i = smul_q15(f1i, 10922i16);
+    let d2r = smul_q15(f2r, 10922i16);
+    let d2i = smul_q15(f2i, 10922i16);
+    let (s1r, s1i) = cmul_q15(d1r, d1i, tw1r, tw1i);
+    let (s2r, s2i) = cmul_q15(d2r, d2i, tw2r, tw2i);
+    let s3r = s1r.wrapping_add(s2r);
+    let s3i = s1i.wrapping_add(s2i);
+    let s0raw_r = s1r.wrapping_sub(s2r);
+    let s0raw_i = s1i.wrapping_sub(s2i);
+    let fmr = d0r.wrapping_sub(s3r >> 1u64);
+    let fmi = d0i.wrapping_sub(s3i >> 1u64);
+    let s0r = smul_q15(s0raw_r, epi3i);
+    let s0i = smul_q15(s0raw_i, epi3i);
+    (
+        d0r.wrapping_add(s3r),
+        d0i.wrapping_add(s3i),
+        fmr.wrapping_sub(s0i),
+        fmi.wrapping_add(s0r),
+        fmr.wrapping_add(s0i),
+        fmi.wrapping_sub(s0r),
+    )
+}
+
+#[inline(always)]
+pub fn bfly4_step_q15(
+    f0r: i16,
+    f0i: i16,
+    f1r: i16,
+    f1i: i16,
+    f2r: i16,
+    f2i: i16,
+    f3r: i16,
+    f3i: i16,
+    tw1r: i16,
+    tw1i: i16,
+    tw2r: i16,
+    tw2i: i16,
+    tw3r: i16,
+    tw3i: i16,
+    inverse: bool,
+) -> (i16, i16, i16, i16, i16, i16, i16, i16)
+    ensures {
+        result ≡ specs.bfly4_step_q15 f0r f0i f1r f1i f2r f2i f3r f3i tw1r tw1i tw2r tw2i tw3r tw3i inverse
+    }
+{
+    let d0r = smul_q15(f0r, 8191i16);
+    let d0i = smul_q15(f0i, 8191i16);
+    let d1r = smul_q15(f1r, 8191i16);
+    let d1i = smul_q15(f1i, 8191i16);
+    let d2r = smul_q15(f2r, 8191i16);
+    let d2i = smul_q15(f2i, 8191i16);
+    let d3r = smul_q15(f3r, 8191i16);
+    let d3i = smul_q15(f3i, 8191i16);
+    let (s0r, s0i) = cmul_q15(d1r, d1i, tw1r, tw1i);
+    let (s1r, s1i) = cmul_q15(d2r, d2i, tw2r, tw2i);
+    let (s2r, s2i) = cmul_q15(d3r, d3i, tw3r, tw3i);
+    let s5r = d0r.wrapping_sub(s1r);
+    let s5i = d0i.wrapping_sub(s1i);
+    let fpr = d0r.wrapping_add(s1r);
+    let fpi = d0i.wrapping_add(s1i);
+    let s3r = s0r.wrapping_add(s2r);
+    let s3i = s0i.wrapping_add(s2i);
+    let s4r = s0r.wrapping_sub(s2r);
+    let s4i = s0i.wrapping_sub(s2i);
+    let out0r = fpr.wrapping_add(s3r);
+    let out0i = fpi.wrapping_add(s3i);
+    let out2r = fpr.wrapping_sub(s3r);
+    let out2i = fpi.wrapping_sub(s3i);
+    if inverse {
+        (
+            out0r,
+            out0i,
+            s5r.wrapping_sub(s4i),
+            s5i.wrapping_add(s4r),
+            out2r,
+            out2i,
+            s5r.wrapping_add(s4i),
+            s5i.wrapping_sub(s4r),
+        )
+    } else {
+        (
+            out0r,
+            out0i,
+            s5r.wrapping_add(s4i),
+            s5i.wrapping_sub(s4r),
+            out2r,
+            out2i,
+            s5r.wrapping_sub(s4i),
+            s5i.wrapping_add(s4r),
+        )
+    }
+}
+
+#[inline(always)]
+pub fn bfly5_step_q15(
+    f0r: i16,
+    f0i: i16,
+    f1r: i16,
+    f1i: i16,
+    f2r: i16,
+    f2i: i16,
+    f3r: i16,
+    f3i: i16,
+    f4r: i16,
+    f4i: i16,
+    tw1r: i16,
+    tw1i: i16,
+    tw2r: i16,
+    tw2i: i16,
+    tw3r: i16,
+    tw3i: i16,
+    tw4r: i16,
+    tw4i: i16,
+    yar: i16,
+    yai: i16,
+    ybr: i16,
+    ybi: i16,
+) -> (i16, i16, i16, i16, i16, i16, i16, i16, i16, i16)
+    ensures {
+        result ≡ specs.bfly5_step_q15 f0r f0i f1r f1i f2r f2i f3r f3i f4r f4i tw1r tw1i tw2r tw2i tw3r tw3i tw4r tw4i yar yai ybr ybi
+    }
+{
+    let s0r = smul_q15(f0r, 6553i16);
+    let s0i = smul_q15(f0i, 6553i16);
+    let d1r = smul_q15(f1r, 6553i16);
+    let d1i = smul_q15(f1i, 6553i16);
+    let d2r = smul_q15(f2r, 6553i16);
+    let d2i = smul_q15(f2i, 6553i16);
+    let d3r = smul_q15(f3r, 6553i16);
+    let d3i = smul_q15(f3i, 6553i16);
+    let d4r = smul_q15(f4r, 6553i16);
+    let d4i = smul_q15(f4i, 6553i16);
+    let (s1r, s1i) = cmul_q15(d1r, d1i, tw1r, tw1i);
+    let (s2r, s2i) = cmul_q15(d2r, d2i, tw2r, tw2i);
+    let (s3r, s3i) = cmul_q15(d3r, d3i, tw3r, tw3i);
+    let (s4r, s4i) = cmul_q15(d4r, d4i, tw4r, tw4i);
+    let s7r = s1r.wrapping_add(s4r);
+    let s7i = s1i.wrapping_add(s4i);
+    let s10r = s1r.wrapping_sub(s4r);
+    let s10i = s1i.wrapping_sub(s4i);
+    let s8r = s2r.wrapping_add(s3r);
+    let s8i = s2i.wrapping_add(s3i);
+    let s9r = s2r.wrapping_sub(s3r);
+    let s9i = s2i.wrapping_sub(s3i);
+
+    let out0r = s0r.wrapping_add(s7r.wrapping_add(s8r));
+    let out0i = s0i.wrapping_add(s7i.wrapping_add(s8i));
+
+    let s5r = s0r.wrapping_add(smul_q15(s7r, yar)).wrapping_add(smul_q15(s8r, ybr));
+    let s5i = s0i.wrapping_add(smul_q15(s7i, yar)).wrapping_add(smul_q15(s8i, ybr));
+    let s6r = smul_q15(s10i, yai).wrapping_add(smul_q15(s9i, ybi));
+    let s6i = 0i16.wrapping_sub(smul_q15(s10r, yai)).wrapping_sub(smul_q15(s9r, ybi));
+
+    let s11r = s0r.wrapping_add(smul_q15(s7r, ybr)).wrapping_add(smul_q15(s8r, yar));
+    let s11i = s0i.wrapping_add(smul_q15(s7i, ybr)).wrapping_add(smul_q15(s8i, yar));
+    let s12r = 0i16.wrapping_sub(smul_q15(s10i, ybi)).wrapping_add(smul_q15(s9i, yai));
+    let s12i = smul_q15(s10r, ybi).wrapping_sub(smul_q15(s9r, yai));
+
+    (
+        out0r,
+        out0i,
+        s5r.wrapping_sub(s6r),
+        s5i.wrapping_sub(s6i),
+        s11r.wrapping_add(s12r),
+        s11i.wrapping_add(s12i),
+        s11r.wrapping_sub(s12r),
+        s11i.wrapping_sub(s12i),
+        s5r.wrapping_add(s6r),
+        s5i.wrapping_add(s6i),
+    )
+}
+
+pub fn bfly2_q15(fout: &mut [[i16; 2]], fstride: usize, twiddles: &[[i16; 2]], m: usize)
+    ensures size { length fout.new ≡ length fout.old }
+    ensures invalid { (m ≡ 0 ⊎ length fout.old < 2 * m) → fout.new ≡ fout.old }
+{
+    let n = fout.len();
+    let tw_len = twiddles.len();
+    if m == 0 || m > n / 2 {
+        return;
+    }
+    let mut k: usize = 0;
+    let mut tw_idx: usize = 0;
+    while k < m {
+        if tw_idx >= tw_len {
+            return;
+        }
+        let [f0r, f0i] = fout[k];
+        let [f1r, f1i] = fout[k + m];
+        let [twr, twi] = twiddles[tw_idx];
+        let (o0r, o0i, o1r, o1i) = bfly2_step_q15(f0r, f0i, f1r, f1i, twr, twi);
+        fout[k] = [o0r, o0i];
+        fout[k + m] = [o1r, o1i];
+        k += 1;
+        if k < m {
+            tw_idx = tw_idx.saturating_add(fstride);
+        }
+    }
+}
+
+pub fn bfly3_q15(fout: &mut [[i16; 2]], fstride: usize, twiddles: &[[i16; 2]], m: usize)
+    ensures size { length fout.new ≡ length fout.old }
+    ensures invalid { (m ≡ 0 ⊎ length fout.old < 3 * m) → fout.new ≡ fout.old }
+{
+    let n = fout.len();
+    let tw_len = twiddles.len();
+    if m == 0 || m > n / 3 {
+        return;
+    }
+    let epi_idx = fstride.saturating_mul(m);
+    if epi_idx >= tw_len {
+        return;
+    }
+    let epi3i = twiddles[epi_idx][1];
+    let m2 = 2 * m;
+    let mut k: usize = 0;
+    let mut tw1: usize = 0;
+    let mut tw2: usize = 0;
+    while k < m {
+        if tw1 >= tw_len || tw2 >= tw_len {
+            return;
+        }
+        let [f0r, f0i] = fout[k];
+        let [f1r, f1i] = fout[k + m];
+        let [f2r, f2i] = fout[k + m2];
+        let [tw1r, tw1i] = twiddles[tw1];
+        let [tw2r, tw2i] = twiddles[tw2];
+        let (o0r, o0i, o1r, o1i, o2r, o2i) =
+            bfly3_step_q15(f0r, f0i, f1r, f1i, f2r, f2i, tw1r, tw1i, tw2r, tw2i, epi3i);
+        fout[k] = [o0r, o0i];
+        fout[k + m] = [o1r, o1i];
+        fout[k + m2] = [o2r, o2i];
+        k += 1;
+        if k < m {
+            tw1 = tw1.saturating_add(fstride);
+            tw2 = tw2.saturating_add(fstride.saturating_mul(2));
+        }
+    }
+}
+
+pub fn bfly4_q15(
+    fout: &mut [[i16; 2]],
+    fstride: usize,
+    twiddles: &[[i16; 2]],
+    m: usize,
+    inverse: bool,
+)
+    ensures size { length fout.new ≡ length fout.old }
+    ensures invalid { (m ≡ 0 ⊎ length fout.old < 4 * m) → fout.new ≡ fout.old }
+{
+    let n = fout.len();
+    let tw_len = twiddles.len();
+    if m == 0 || m > n / 4 {
+        return;
+    }
+    let m2 = 2 * m;
+    let m3 = 3 * m;
+    let mut k: usize = 0;
+    let mut tw1: usize = 0;
+    let mut tw2: usize = 0;
+    let mut tw3: usize = 0;
+    while k < m {
+        if tw1 >= tw_len || tw2 >= tw_len || tw3 >= tw_len {
+            return;
+        }
+        let [f0r, f0i] = fout[k];
+        let [f1r, f1i] = fout[k + m];
+        let [f2r, f2i] = fout[k + m2];
+        let [f3r, f3i] = fout[k + m3];
+        let [tw1r, tw1i] = twiddles[tw1];
+        let [tw2r, tw2i] = twiddles[tw2];
+        let [tw3r, tw3i] = twiddles[tw3];
+        let (o0r, o0i, o1r, o1i, o2r, o2i, o3r, o3i) = bfly4_step_q15(
+            f0r, f0i, f1r, f1i, f2r, f2i, f3r, f3i, tw1r, tw1i, tw2r, tw2i, tw3r, tw3i, inverse,
+        );
+        fout[k] = [o0r, o0i];
+        fout[k + m] = [o1r, o1i];
+        fout[k + m2] = [o2r, o2i];
+        fout[k + m3] = [o3r, o3i];
+        k += 1;
+        if k < m {
+            tw1 = tw1.saturating_add(fstride);
+            tw2 = tw2.saturating_add(fstride.saturating_mul(2));
+            tw3 = tw3.saturating_add(fstride.saturating_mul(3));
+        }
+    }
+}
+
+pub fn bfly5_q15(fout: &mut [[i16; 2]], fstride: usize, twiddles: &[[i16; 2]], m: usize)
+    ensures size { length fout.new ≡ length fout.old }
+    ensures invalid { (m ≡ 0 ⊎ length fout.old < 5 * m) → fout.new ≡ fout.old }
+{
+    let n = fout.len();
+    let tw_len = twiddles.len();
+    if m == 0 || m > n / 5 {
+        return;
+    }
+    let ya_idx = fstride.saturating_mul(m);
+    let yb_idx = ya_idx.saturating_mul(2);
+    if ya_idx >= tw_len || yb_idx >= tw_len {
+        return;
+    }
+    let [yar, yai] = twiddles[ya_idx];
+    let [ybr, ybi] = twiddles[yb_idx];
+    let m2 = 2 * m;
+    let m3 = 3 * m;
+    let m4 = 4 * m;
+    let mut u: usize = 0;
+    let mut tw1: usize = 0;
+    let mut tw2: usize = 0;
+    let mut tw3: usize = 0;
+    let mut tw4: usize = 0;
+    while u < m {
+        if tw1 >= tw_len || tw2 >= tw_len || tw3 >= tw_len || tw4 >= tw_len {
+            return;
+        }
+        let [f0r, f0i] = fout[u];
+        let [f1r, f1i] = fout[u + m];
+        let [f2r, f2i] = fout[u + m2];
+        let [f3r, f3i] = fout[u + m3];
+        let [f4r, f4i] = fout[u + m4];
+        let [tw1r, tw1i] = twiddles[tw1];
+        let [tw2r, tw2i] = twiddles[tw2];
+        let [tw3r, tw3i] = twiddles[tw3];
+        let [tw4r, tw4i] = twiddles[tw4];
+        let (o0r, o0i, o1r, o1i, o2r, o2i, o3r, o3i, o4r, o4i) = bfly5_step_q15(
+            f0r, f0i, f1r, f1i, f2r, f2i, f3r, f3i, f4r, f4i, tw1r, tw1i, tw2r, tw2i, tw3r, tw3i,
+            tw4r, tw4i, yar, yai, ybr, ybi,
+        );
+        fout[u] = [o0r, o0i];
+        fout[u + m] = [o1r, o1i];
+        fout[u + m2] = [o2r, o2i];
+        fout[u + m3] = [o3r, o3i];
+        fout[u + m4] = [o4r, o4i];
+        u += 1;
+        if u < m {
+            tw1 = tw1.saturating_add(fstride);
+            tw2 = tw2.saturating_add(fstride.saturating_mul(2));
+            tw3 = tw3.saturating_add(fstride.saturating_mul(3));
+            tw4 = tw4.saturating_add(fstride.saturating_mul(4));
+        }
+    }
+}
+
+pub fn bfly_generic_q15(
+    fout: &mut [[i16; 2]],
+    fstride: usize,
+    twiddles: &[[i16; 2]],
+    norig: usize,
+    m: usize,
+    p: usize,
+    scratch: &mut [[i16; 2]],
+)
+    ensures size {
+        (length fout.new ≡ length fout.old) × (length scratch.new ≡ length scratch.old)
+    }
+{
+    let n = fout.len();
+    let tw_len = twiddles.len();
+    if m == 0 || p == 0 || norig == 0 || norig > tw_len || p > n / m || scratch.len() < p {
+        return;
+    }
+    let scale_u = 32767usize / p;
+    let scale = scale_u as i16;
+    let mut u: usize = 0;
+    while u < m {
+        let mut q1: usize = 0;
+        let mut k: usize = u;
+        while q1 < p {
+            if k >= n {
+                return;
+            }
+            let [fr, fi] = fout[k];
+            scratch[q1] = [smul_q15(fr, scale), smul_q15(fi, scale)];
+            q1 += 1;
+            if q1 < p {
+                k = k.saturating_add(m);
+            }
+        }
+        q1 = 0;
+        k = u;
+        while q1 < p {
+            if k >= n {
+                return;
+            }
+            let mut acc_r = scratch[0][0];
+            let mut acc_i = scratch[0][1];
+            let step = fstride.saturating_mul(k);
+            let mut twidx: usize = 0;
+            let mut q: usize = 1;
+            while q < p {
+                twidx = twidx.saturating_add(step);
+                if twidx >= norig {
+                    twidx -= norig;
+                }
+                if twidx >= norig {
+                    twidx %= norig;
+                }
+                let [sr, si] = scratch[q];
+                let [tr, ti] = twiddles[twidx];
+                let (pr, pi) = cmul_q15(sr, si, tr, ti);
+                acc_r = acc_r.wrapping_add(pr);
+                acc_i = acc_i.wrapping_add(pi);
+                q += 1;
+            }
+            fout[k] = [acc_r, acc_i];
+            q1 += 1;
+            if q1 < p {
+                k = k.saturating_add(m);
+            }
+        }
+        u += 1;
+    }
+}
+
+#[test]
+fn q15_bfly2_unit()
+    panics_only_if { ⊤ }
+{
+    let mut data = [[16384i16, 0], [16384, 0]];
+    let tw = [[32767i16, 0], [-32767, 0]];
+    bfly2_q15(&mut data, 1, &tw, 1);
+    assert!(data[0][0] == 16384 && data[0][1] == 0);
+    assert!(data[1][0] == 0 && data[1][1] == 0);
+}

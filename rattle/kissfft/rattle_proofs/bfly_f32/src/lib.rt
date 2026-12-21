@@ -1,0 +1,498 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Proved mixed-radix complex `f32` butterflies (`bfly2`, `bfly3`, `bfly4`, `bfly5`, `bfly_generic`)
+//! matching `mborgerding/kissfft` under Regime B (exact IEEE-754 binary32, no FMA contraction).
+
+use core::ops::{Add, Mul, Neg, Sub};
+
+ghost { from RattleIeee.Arithmetic use add, mul, sub };
+ghost { from RattleIeee.Float use binary32, canonicalize, neg };
+
+// Exact binary32 scalar helpers and the complex multiply, with contracts, come from `dsp_core`.
+pub use dsp_core::cmul32;
+use dsp_core::{add32, mul32, neg32, sub32};
+
+#[inline(always)]
+pub fn bfly2_step(
+    f0r: f32,
+    f0i: f32,
+    f1r: f32,
+    f1i: f32,
+    twr: f32,
+    twi: f32,
+) -> (f32, f32, f32, f32)
+    ensures {
+        (
+            canonicalize result.0,
+            canonicalize result.1,
+            canonicalize result.2,
+            canonicalize result.3,
+        ) ≡ specs.bfly2_step32 f0r f0i f1r f1i twr twi
+    }
+{
+    let (tr, ti) = cmul32(f1r, f1i, twr, twi);
+    (add32(f0r, tr), add32(f0i, ti), sub32(f0r, tr), sub32(f0i, ti))
+}
+
+#[inline(always)]
+pub fn bfly3_step(
+    f0r: f32,
+    f0i: f32,
+    f1r: f32,
+    f1i: f32,
+    f2r: f32,
+    f2i: f32,
+    tw1r: f32,
+    tw1i: f32,
+    tw2r: f32,
+    tw2i: f32,
+    epi3i: f32,
+    half: f32,
+) -> (f32, f32, f32, f32, f32, f32)
+    ensures {
+        (
+            canonicalize result.0,
+            canonicalize result.1,
+            canonicalize result.2,
+            canonicalize result.3,
+            canonicalize result.4,
+            canonicalize result.5,
+        ) ≡ specs.bfly3_step32 f0r f0i f1r f1i f2r f2i tw1r tw1i tw2r tw2i epi3i half
+    }
+{
+    let (s1r, s1i) = cmul32(f1r, f1i, tw1r, tw1i);
+    let (s2r, s2i) = cmul32(f2r, f2i, tw2r, tw2i);
+    let s3r = add32(s1r, s2r);
+    let s3i = add32(s1i, s2i);
+    let s0raw_r = sub32(s1r, s2r);
+    let s0raw_i = sub32(s1i, s2i);
+    let fmr = sub32(f0r, mul32(s3r, half));
+    let fmi = sub32(f0i, mul32(s3i, half));
+    let s0r = mul32(s0raw_r, epi3i);
+    let s0i = mul32(s0raw_i, epi3i);
+    (
+        add32(f0r, s3r),
+        add32(f0i, s3i),
+        sub32(fmr, s0i),
+        add32(fmi, s0r),
+        add32(fmr, s0i),
+        sub32(fmi, s0r),
+    )
+}
+
+#[inline(always)]
+pub fn bfly4_step(
+    f0r: f32,
+    f0i: f32,
+    f1r: f32,
+    f1i: f32,
+    f2r: f32,
+    f2i: f32,
+    f3r: f32,
+    f3i: f32,
+    tw1r: f32,
+    tw1i: f32,
+    tw2r: f32,
+    tw2i: f32,
+    tw3r: f32,
+    tw3i: f32,
+    inverse: bool,
+) -> (f32, f32, f32, f32, f32, f32, f32, f32)
+    ensures {
+        (
+            canonicalize result.0,
+            canonicalize result.1,
+            canonicalize result.2,
+            canonicalize result.3,
+            canonicalize result.4,
+            canonicalize result.5,
+            canonicalize result.6,
+            canonicalize result.7,
+        ) ≡ specs.bfly4_step32 f0r f0i f1r f1i f2r f2i f3r f3i tw1r tw1i tw2r tw2i tw3r tw3i inverse
+    }
+{
+    let (s0r, s0i) = cmul32(f1r, f1i, tw1r, tw1i);
+    let (s1r, s1i) = cmul32(f2r, f2i, tw2r, tw2i);
+    let (s2r, s2i) = cmul32(f3r, f3i, tw3r, tw3i);
+    let s5r = sub32(f0r, s1r);
+    let s5i = sub32(f0i, s1i);
+    let fpr = add32(f0r, s1r);
+    let fpi = add32(f0i, s1i);
+    let s3r = add32(s0r, s2r);
+    let s3i = add32(s0i, s2i);
+    let s4r = sub32(s0r, s2r);
+    let s4i = sub32(s0i, s2i);
+    let out0r = add32(fpr, s3r);
+    let out0i = add32(fpi, s3i);
+    let out2r = sub32(fpr, s3r);
+    let out2i = sub32(fpi, s3i);
+    if inverse {
+        (
+            out0r,
+            out0i,
+            sub32(s5r, s4i),
+            add32(s5i, s4r),
+            out2r,
+            out2i,
+            add32(s5r, s4i),
+            sub32(s5i, s4r),
+        )
+    } else {
+        (
+            out0r,
+            out0i,
+            add32(s5r, s4i),
+            sub32(s5i, s4r),
+            out2r,
+            out2i,
+            sub32(s5r, s4i),
+            add32(s5i, s4r),
+        )
+    }
+}
+
+#[inline(always)]
+pub fn bfly5_step(
+    f0r: f32,
+    f0i: f32,
+    f1r: f32,
+    f1i: f32,
+    f2r: f32,
+    f2i: f32,
+    f3r: f32,
+    f3i: f32,
+    f4r: f32,
+    f4i: f32,
+    tw1r: f32,
+    tw1i: f32,
+    tw2r: f32,
+    tw2i: f32,
+    tw3r: f32,
+    tw3i: f32,
+    tw4r: f32,
+    tw4i: f32,
+    yar: f32,
+    yai: f32,
+    ybr: f32,
+    ybi: f32,
+) -> (f32, f32, f32, f32, f32, f32, f32, f32, f32, f32)
+    ensures {
+        (
+            canonicalize result.0,
+            canonicalize result.1,
+            canonicalize result.2,
+            canonicalize result.3,
+            canonicalize result.4,
+            canonicalize result.5,
+            canonicalize result.6,
+            canonicalize result.7,
+            canonicalize result.8,
+            canonicalize result.9,
+        ) ≡ specs.bfly5_step32 f0r f0i f1r f1i f2r f2i f3r f3i f4r f4i tw1r tw1i tw2r tw2i tw3r tw3i tw4r tw4i yar yai ybr ybi
+    }
+{
+    let (s1r, s1i) = cmul32(f1r, f1i, tw1r, tw1i);
+    let (s2r, s2i) = cmul32(f2r, f2i, tw2r, tw2i);
+    let (s3r, s3i) = cmul32(f3r, f3i, tw3r, tw3i);
+    let (s4r, s4i) = cmul32(f4r, f4i, tw4r, tw4i);
+    let s7r = add32(s1r, s4r);
+    let s7i = add32(s1i, s4i);
+    let s10r = sub32(s1r, s4r);
+    let s10i = sub32(s1i, s4i);
+    let s8r = add32(s2r, s3r);
+    let s8i = add32(s2i, s3i);
+    let s9r = sub32(s2r, s3r);
+    let s9i = sub32(s2i, s3i);
+
+    let out0r = add32(f0r, add32(s7r, s8r));
+    let out0i = add32(f0i, add32(s7i, s8i));
+
+    let s5r = add32(add32(f0r, mul32(s7r, yar)), mul32(s8r, ybr));
+    let s5i = add32(add32(f0i, mul32(s7i, yar)), mul32(s8i, ybr));
+    let s6r = add32(mul32(s10i, yai), mul32(s9i, ybi));
+    let s6i = sub32(neg32(mul32(s10r, yai)), mul32(s9r, ybi));
+
+    let s11r = add32(add32(f0r, mul32(s7r, ybr)), mul32(s8r, yar));
+    let s11i = add32(add32(f0i, mul32(s7i, ybr)), mul32(s8i, yar));
+    let s12r = add32(neg32(mul32(s10i, ybi)), mul32(s9i, yai));
+    let s12i = sub32(mul32(s10r, ybi), mul32(s9r, yai));
+
+    (
+        out0r,
+        out0i,
+        sub32(s5r, s6r),
+        sub32(s5i, s6i),
+        add32(s11r, s12r),
+        add32(s11i, s12i),
+        sub32(s11r, s12r),
+        sub32(s11i, s12i),
+        add32(s5r, s6r),
+        add32(s5i, s6i),
+    )
+}
+
+pub fn bfly2(fout: &mut [[f32; 2]], fstride: usize, twiddles: &[[f32; 2]], m: usize)
+    ensures size { length fout.new ≡ length fout.old }
+    ensures invalid { (m ≡ 0 ⊎ length fout.old < 2 * m) → fout.new ≡ fout.old }
+{
+    let n = fout.len();
+    let tw_len = twiddles.len();
+    if m == 0 || m > n / 2 {
+        return;
+    }
+    if fstride > tw_len / m {
+        return;
+    }
+    let mut k: usize = 0;
+    let mut tw_idx: usize = 0;
+    while k < m {
+        if tw_idx >= tw_len {
+            return;
+        }
+        let [f0r, f0i] = fout[k];
+        let [f1r, f1i] = fout[k + m];
+        let [twr, twi] = twiddles[tw_idx];
+        let (o0r, o0i, o1r, o1i) = bfly2_step(f0r, f0i, f1r, f1i, twr, twi);
+        fout[k] = [o0r, o0i];
+        fout[k + m] = [o1r, o1i];
+        k += 1;
+        if k < m {
+            tw_idx = tw_idx.saturating_add(fstride);
+        }
+    }
+}
+
+pub fn bfly3(fout: &mut [[f32; 2]], fstride: usize, twiddles: &[[f32; 2]], m: usize)
+    ensures size { length fout.new ≡ length fout.old }
+    ensures invalid { (m ≡ 0 ⊎ length fout.old < 3 * m) → fout.new ≡ fout.old }
+{
+    let n = fout.len();
+    let tw_len = twiddles.len();
+    if m == 0 || m > n / 3 {
+        return;
+    }
+    let epi_idx = fstride.saturating_mul(m);
+    if epi_idx >= tw_len {
+        return;
+    }
+    let epi3i = twiddles[epi_idx][1];
+    let m2 = 2 * m;
+    let mut k: usize = 0;
+    let mut tw1: usize = 0;
+    let mut tw2: usize = 0;
+    while k < m {
+        if tw1 >= tw_len || tw2 >= tw_len {
+            return;
+        }
+        let [f0r, f0i] = fout[k];
+        let [f1r, f1i] = fout[k + m];
+        let [f2r, f2i] = fout[k + m2];
+        let [tw1r, tw1i] = twiddles[tw1];
+        let [tw2r, tw2i] = twiddles[tw2];
+        let (o0r, o0i, o1r, o1i, o2r, o2i) =
+            bfly3_step(f0r, f0i, f1r, f1i, f2r, f2i, tw1r, tw1i, tw2r, tw2i, epi3i, 0.5);
+        fout[k] = [o0r, o0i];
+        fout[k + m] = [o1r, o1i];
+        fout[k + m2] = [o2r, o2i];
+        k += 1;
+        if k < m {
+            tw1 = tw1.saturating_add(fstride);
+            tw2 = tw2.saturating_add(fstride.saturating_mul(2));
+        }
+    }
+}
+
+pub fn bfly4(
+    fout: &mut [[f32; 2]],
+    fstride: usize,
+    twiddles: &[[f32; 2]],
+    m: usize,
+    inverse: bool,
+)
+    ensures size { length fout.new ≡ length fout.old }
+    ensures invalid { (m ≡ 0 ⊎ length fout.old < 4 * m) → fout.new ≡ fout.old }
+{
+    let n = fout.len();
+    let tw_len = twiddles.len();
+    if m == 0 || m > n / 4 {
+        return;
+    }
+    let m2 = 2 * m;
+    let m3 = 3 * m;
+    let mut k: usize = 0;
+    let mut tw1: usize = 0;
+    let mut tw2: usize = 0;
+    let mut tw3: usize = 0;
+    while k < m {
+        if tw1 >= tw_len || tw2 >= tw_len || tw3 >= tw_len {
+            return;
+        }
+        let [f0r, f0i] = fout[k];
+        let [f1r, f1i] = fout[k + m];
+        let [f2r, f2i] = fout[k + m2];
+        let [f3r, f3i] = fout[k + m3];
+        let [tw1r, tw1i] = twiddles[tw1];
+        let [tw2r, tw2i] = twiddles[tw2];
+        let [tw3r, tw3i] = twiddles[tw3];
+        let (o0r, o0i, o1r, o1i, o2r, o2i, o3r, o3i) = bfly4_step(
+            f0r, f0i, f1r, f1i, f2r, f2i, f3r, f3i, tw1r, tw1i, tw2r, tw2i, tw3r, tw3i, inverse,
+        );
+        fout[k] = [o0r, o0i];
+        fout[k + m] = [o1r, o1i];
+        fout[k + m2] = [o2r, o2i];
+        fout[k + m3] = [o3r, o3i];
+        k += 1;
+        if k < m {
+            tw1 = tw1.saturating_add(fstride);
+            tw2 = tw2.saturating_add(fstride.saturating_mul(2));
+            tw3 = tw3.saturating_add(fstride.saturating_mul(3));
+        }
+    }
+}
+
+pub fn bfly5(fout: &mut [[f32; 2]], fstride: usize, twiddles: &[[f32; 2]], m: usize)
+    ensures size { length fout.new ≡ length fout.old }
+    ensures invalid { (m ≡ 0 ⊎ length fout.old < 5 * m) → fout.new ≡ fout.old }
+{
+    let n = fout.len();
+    let tw_len = twiddles.len();
+    if m == 0 || m > n / 5 {
+        return;
+    }
+    let ya_idx = fstride.saturating_mul(m);
+    let yb_idx = ya_idx.saturating_mul(2);
+    if ya_idx >= tw_len || yb_idx >= tw_len {
+        return;
+    }
+    let [yar, yai] = twiddles[ya_idx];
+    let [ybr, ybi] = twiddles[yb_idx];
+    let m2 = 2 * m;
+    let m3 = 3 * m;
+    let m4 = 4 * m;
+    let mut u: usize = 0;
+    let mut tw1: usize = 0;
+    let mut tw2: usize = 0;
+    let mut tw3: usize = 0;
+    let mut tw4: usize = 0;
+    while u < m {
+        if tw1 >= tw_len || tw2 >= tw_len || tw3 >= tw_len || tw4 >= tw_len {
+            return;
+        }
+        let [f0r, f0i] = fout[u];
+        let [f1r, f1i] = fout[u + m];
+        let [f2r, f2i] = fout[u + m2];
+        let [f3r, f3i] = fout[u + m3];
+        let [f4r, f4i] = fout[u + m4];
+        let [tw1r, tw1i] = twiddles[tw1];
+        let [tw2r, tw2i] = twiddles[tw2];
+        let [tw3r, tw3i] = twiddles[tw3];
+        let [tw4r, tw4i] = twiddles[tw4];
+        let (o0r, o0i, o1r, o1i, o2r, o2i, o3r, o3i, o4r, o4i) = bfly5_step(
+            f0r, f0i, f1r, f1i, f2r, f2i, f3r, f3i, f4r, f4i, tw1r, tw1i, tw2r, tw2i, tw3r, tw3i,
+            tw4r, tw4i, yar, yai, ybr, ybi,
+        );
+        fout[u] = [o0r, o0i];
+        fout[u + m] = [o1r, o1i];
+        fout[u + m2] = [o2r, o2i];
+        fout[u + m3] = [o3r, o3i];
+        fout[u + m4] = [o4r, o4i];
+        u += 1;
+        if u < m {
+            tw1 = tw1.saturating_add(fstride);
+            tw2 = tw2.saturating_add(fstride.saturating_mul(2));
+            tw3 = tw3.saturating_add(fstride.saturating_mul(3));
+            tw4 = tw4.saturating_add(fstride.saturating_mul(4));
+        }
+    }
+}
+
+pub fn bfly_generic(
+    fout: &mut [[f32; 2]],
+    fstride: usize,
+    twiddles: &[[f32; 2]],
+    norig: usize,
+    m: usize,
+    p: usize,
+    scratch: &mut [[f32; 2]],
+)
+    ensures size {
+        (length fout.new ≡ length fout.old) × (length scratch.new ≡ length scratch.old)
+    }
+{
+    let n = fout.len();
+    let tw_len = twiddles.len();
+    if m == 0 || p == 0 || norig == 0 || norig > tw_len || p > n / m || scratch.len() < p {
+        return;
+    }
+    let mut u: usize = 0;
+    while u < m {
+        let mut q1: usize = 0;
+        let mut k: usize = u;
+        while q1 < p {
+            if k >= n {
+                return;
+            }
+            scratch[q1] = fout[k];
+            q1 += 1;
+            if q1 < p {
+                k = k.saturating_add(m);
+            }
+        }
+        q1 = 0;
+        k = u;
+        while q1 < p {
+            if k >= n {
+                return;
+            }
+            let mut acc_r = scratch[0][0];
+            let mut acc_i = scratch[0][1];
+            let step = fstride.saturating_mul(k);
+            let mut twidx: usize = 0;
+            let mut q: usize = 1;
+            while q < p {
+                twidx = twidx.saturating_add(step);
+                if twidx >= norig {
+                    twidx -= norig;
+                }
+                if twidx >= norig {
+                    twidx %= norig;
+                }
+                let [sr, si] = scratch[q];
+                let [tr, ti] = twiddles[twidx];
+                let (pr, pi) = cmul32(sr, si, tr, ti);
+                acc_r = add32(acc_r, pr);
+                acc_i = add32(acc_i, pi);
+                q += 1;
+            }
+            fout[k] = [acc_r, acc_i];
+            q1 += 1;
+            if q1 < p {
+                k = k.saturating_add(m);
+            }
+        }
+        u += 1;
+    }
+}
+
+#[test]
+fn bfly2_unit()
+    panics_only_if { ⊤ }
+{
+    let mut data = [[1.0f32, 0.0], [1.0, 0.0]];
+    let tw = [[1.0f32, 0.0], [-1.0, 0.0]];
+    bfly2(&mut data, 1, &tw, 1);
+    assert!(data[0][0] == 2.0 && data[0][1] == 0.0);
+    assert!(data[1][0] == 0.0 && data[1][1] == 0.0);
+}
+
+#[test]
+fn bfly4_unit()
+    panics_only_if { ⊤ }
+{
+    let mut data = [[1.0f32, 0.0], [1.0, 0.0], [1.0, 0.0], [1.0, 0.0]];
+    let tw = [[1.0f32, 0.0], [0.0, -1.0], [-1.0, 0.0], [0.0, 1.0]];
+    bfly4(&mut data, 1, &tw, 1, false);
+    assert!(data[0][0] == 4.0 && data[0][1] == 0.0);
+    assert!(data[1][0] == 0.0 && data[2][0] == 0.0 && data[3][0] == 0.0);
+}

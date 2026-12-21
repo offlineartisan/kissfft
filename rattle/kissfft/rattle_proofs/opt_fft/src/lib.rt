@@ -1,0 +1,2175 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Roofline-optimized KissFFT kernels:
+//! - Coarse-grained whole-FFT & batched entry points (single FFI cross, zero heap alloc)
+//! - Precomputed permutation + contiguous split stage-twiddle LUTs (iterative, zero recursion)
+//! - Explicit `core::simd::f32x8` / `f32x4` AVX2 butterflies (Regime B: exact IEEE-754, no FMA)
+//! - Fused real Hermitian FFT (`opt_fftr_forward`, `opt_fftr_inverse`) with `f32x8` pack/unpack
+//! - Fused 2D complex FFT (`opt_fft_2d_f32`)
+//! - Explicit `core::simd::i16x8` / `i32x8` AVX2 Q15 whole-FFT (Regime A: 0 LSB exact)
+
+use core::ops::{Add, Mul, Neg, Sub};
+use core::simd::prelude::*;
+
+ghost { from RattleIeee.Arithmetic use add, mul, sub };
+ghost { from RattleIeee.Float use binary32, canonical_nan, canonicalize, neg };
+
+const MAX_STACK_N: usize = 1024;
+const MAX_GENERIC_P: usize = 64;
+
+// Exact binary32 scalar and SIMD complex arithmetic, with contracts, comes from `dsp_core`
+// (prototypes/dsp_core). `cmul_f32x8` and `cmul_f32x4` stay part of this crate's API.
+pub use dsp_core::{cmul_f32x4, cmul_f32x8};
+use dsp_core::{add32, cmul32, mul32, neg32, sub32};
+
+// ============================================================================
+// Proved scalar & SIMD f32 butterflies (exact lane-by-lane Regime B proofs)
+// ============================================================================
+
+#[inline(always)]
+pub fn bfly2_scalar(
+    f0r: f32, f0i: f32, f1r: f32, f1i: f32, twr: f32, twi: f32,
+) -> (f32, f32, f32, f32)
+    ensures {
+        (canonicalize result.0, canonicalize result.1, canonicalize result.2, canonicalize result.3)
+        ≡ specs.bfly2_step32 f0r f0i f1r f1i twr twi
+    }
+{
+    let (tr, ti) = cmul32(f1r, f1i, twr, twi);
+    (add32(f0r, tr), add32(f0i, ti), sub32(f0r, tr), sub32(f0i, ti))
+}
+
+#[inline(always)]
+pub fn bfly2_f32x8(
+    f0r: f32x8, f0i: f32x8, f1r: f32x8, f1i: f32x8, twr: f32x8, twi: f32x8,
+) -> (f32x8, f32x8, f32x8, f32x8)
+    ensures {
+        (l : ℕ) → l < 8 →
+            (specs.clane_f32 result.0 l, specs.clane_f32 result.1 l,
+             specs.clane_f32 result.2 l, specs.clane_f32 result.3 l)
+            ≡ specs.bfly2_step32
+                (specs.lane_f32 f0r l) (specs.lane_f32 f0i l)
+                (specs.lane_f32 f1r l) (specs.lane_f32 f1i l)
+                (specs.lane_f32 twr l) (specs.lane_f32 twi l)
+    }
+{
+    let (tr, ti) = cmul_f32x8(f1r, f1i, twr, twi);
+    (f0r + tr, f0i + ti, f0r - tr, f0i - ti)
+}
+
+#[inline(always)]
+pub fn bfly3_scalar(
+    f0r: f32, f0i: f32, f1r: f32, f1i: f32, f2r: f32, f2i: f32,
+    tw1r: f32, tw1i: f32, tw2r: f32, tw2i: f32, epi3i: f32, half: f32,
+) -> (f32, f32, f32, f32, f32, f32)
+    ensures {
+        (canonicalize result.0, canonicalize result.1, canonicalize result.2,
+         canonicalize result.3, canonicalize result.4, canonicalize result.5)
+        ≡ specs.bfly3_step32 f0r f0i f1r f1i f2r f2i tw1r tw1i tw2r tw2i epi3i half
+    }
+{
+    let (s1r, s1i) = cmul32(f1r, f1i, tw1r, tw1i);
+    let (s2r, s2i) = cmul32(f2r, f2i, tw2r, tw2i);
+    let s3r = add32(s1r, s2r);
+    let s3i = add32(s1i, s2i);
+    let s0raw_r = sub32(s1r, s2r);
+    let s0raw_i = sub32(s1i, s2i);
+    let fmr = sub32(f0r, mul32(s3r, half));
+    let fmi = sub32(f0i, mul32(s3i, half));
+    let s0r = mul32(s0raw_r, epi3i);
+    let s0i = mul32(s0raw_i, epi3i);
+    (
+        add32(f0r, s3r),
+        add32(f0i, s3i),
+        sub32(fmr, s0i),
+        add32(fmi, s0r),
+        add32(fmr, s0i),
+        sub32(fmi, s0r),
+    )
+}
+
+#[inline(always)]
+pub fn bfly3_f32x8(
+    f0r: f32x8, f0i: f32x8, f1r: f32x8, f1i: f32x8, f2r: f32x8, f2i: f32x8,
+    tw1r: f32x8, tw1i: f32x8, tw2r: f32x8, tw2i: f32x8, epi3i: f32x8, half: f32x8,
+) -> (f32x8, f32x8, f32x8, f32x8, f32x8, f32x8)
+    ensures {
+        (l : ℕ) → l < 8 →
+            (specs.clane_f32 result.0 l, specs.clane_f32 result.1 l,
+             specs.clane_f32 result.2 l, specs.clane_f32 result.3 l,
+             specs.clane_f32 result.4 l, specs.clane_f32 result.5 l)
+            ≡ specs.bfly3_step32
+                (specs.lane_f32 f0r l) (specs.lane_f32 f0i l)
+                (specs.lane_f32 f1r l) (specs.lane_f32 f1i l)
+                (specs.lane_f32 f2r l) (specs.lane_f32 f2i l)
+                (specs.lane_f32 tw1r l) (specs.lane_f32 tw1i l)
+                (specs.lane_f32 tw2r l) (specs.lane_f32 tw2i l)
+                (specs.lane_f32 epi3i l) (specs.lane_f32 half l)
+    }
+{
+    let (s1r, s1i) = cmul_f32x8(f1r, f1i, tw1r, tw1i);
+    let (s2r, s2i) = cmul_f32x8(f2r, f2i, tw2r, tw2i);
+    let s3r = s1r + s2r;
+    let s3i = s1i + s2i;
+    let s0raw_r = s1r - s2r;
+    let s0raw_i = s1i - s2i;
+    let fmr = f0r - s3r * half;
+    let fmi = f0i - s3i * half;
+    let s0r = s0raw_r * epi3i;
+    let s0i = s0raw_i * epi3i;
+    (f0r + s3r, f0i + s3i, fmr - s0i, fmi + s0r, fmr + s0i, fmi - s0r)
+}
+
+#[inline(always)]
+pub fn bfly4_scalar(
+    f0r: f32, f0i: f32, f1r: f32, f1i: f32, f2r: f32, f2i: f32, f3r: f32, f3i: f32,
+    tw1r: f32, tw1i: f32, tw2r: f32, tw2i: f32, tw3r: f32, tw3i: f32, inverse: bool,
+) -> (f32, f32, f32, f32, f32, f32, f32, f32)
+    ensures {
+        (canonicalize result.0, canonicalize result.1, canonicalize result.2, canonicalize result.3,
+         canonicalize result.4, canonicalize result.5, canonicalize result.6, canonicalize result.7)
+        ≡ specs.bfly4_step32 f0r f0i f1r f1i f2r f2i f3r f3i tw1r tw1i tw2r tw2i tw3r tw3i inverse
+    }
+{
+    let (s0r, s0i) = cmul32(f1r, f1i, tw1r, tw1i);
+    let (s1r, s1i) = cmul32(f2r, f2i, tw2r, tw2i);
+    let (s2r, s2i) = cmul32(f3r, f3i, tw3r, tw3i);
+    let s5r = sub32(f0r, s1r);
+    let s5i = sub32(f0i, s1i);
+    let fpr = add32(f0r, s1r);
+    let fpi = add32(f0i, s1i);
+    let s3r = add32(s0r, s2r);
+    let s3i = add32(s0i, s2i);
+    let s4r = sub32(s0r, s2r);
+    let s4i = sub32(s0i, s2i);
+    let out0r = add32(fpr, s3r);
+    let out0i = add32(fpi, s3i);
+    let out2r = sub32(fpr, s3r);
+    let out2i = sub32(fpi, s3i);
+    if inverse {
+        (out0r, out0i, sub32(s5r, s4i), add32(s5i, s4r), out2r, out2i, add32(s5r, s4i), sub32(s5i, s4r))
+    } else {
+        (out0r, out0i, add32(s5r, s4i), sub32(s5i, s4r), out2r, out2i, sub32(s5r, s4i), add32(s5i, s4r))
+    }
+}
+
+#[inline(always)]
+pub fn bfly4_f32x8(
+    f0r: f32x8, f0i: f32x8, f1r: f32x8, f1i: f32x8, f2r: f32x8, f2i: f32x8, f3r: f32x8, f3i: f32x8,
+    tw1r: f32x8, tw1i: f32x8, tw2r: f32x8, tw2i: f32x8, tw3r: f32x8, tw3i: f32x8, inverse: bool,
+) -> (f32x8, f32x8, f32x8, f32x8, f32x8, f32x8, f32x8, f32x8)
+    ensures {
+        (l : ℕ) → l < 8 →
+            (specs.clane_f32 result.0 l, specs.clane_f32 result.1 l,
+             specs.clane_f32 result.2 l, specs.clane_f32 result.3 l,
+             specs.clane_f32 result.4 l, specs.clane_f32 result.5 l,
+             specs.clane_f32 result.6 l, specs.clane_f32 result.7 l)
+            ≡ specs.bfly4_step32
+                (specs.lane_f32 f0r l) (specs.lane_f32 f0i l)
+                (specs.lane_f32 f1r l) (specs.lane_f32 f1i l)
+                (specs.lane_f32 f2r l) (specs.lane_f32 f2i l)
+                (specs.lane_f32 f3r l) (specs.lane_f32 f3i l)
+                (specs.lane_f32 tw1r l) (specs.lane_f32 tw1i l)
+                (specs.lane_f32 tw2r l) (specs.lane_f32 tw2i l)
+                (specs.lane_f32 tw3r l) (specs.lane_f32 tw3i l)
+                inverse
+    }
+{
+    let (s0r, s0i) = cmul_f32x8(f1r, f1i, tw1r, tw1i);
+    let (s1r, s1i) = cmul_f32x8(f2r, f2i, tw2r, tw2i);
+    let (s2r, s2i) = cmul_f32x8(f3r, f3i, tw3r, tw3i);
+    let s5r = f0r - s1r;
+    let s5i = f0i - s1i;
+    let fpr = f0r + s1r;
+    let fpi = f0i + s1i;
+    let s3r = s0r + s2r;
+    let s3i = s0i + s2i;
+    let s4r = s0r - s2r;
+    let s4i = s0i - s2i;
+    let out0r = fpr + s3r;
+    let out0i = fpi + s3i;
+    let out2r = fpr - s3r;
+    let out2i = fpi - s3i;
+    if inverse {
+        (out0r, out0i, s5r - s4i, s5i + s4r, out2r, out2i, s5r + s4i, s5i - s4r)
+    } else {
+        (out0r, out0i, s5r + s4i, s5i - s4r, out2r, out2i, s5r - s4i, s5i + s4r)
+    }
+}
+
+#[inline(always)]
+pub fn bfly4_f32x4(
+    f0r: f32x4, f0i: f32x4, f1r: f32x4, f1i: f32x4, f2r: f32x4, f2i: f32x4, f3r: f32x4, f3i: f32x4,
+    tw1r: f32x4, tw1i: f32x4, tw2r: f32x4, tw2i: f32x4, tw3r: f32x4, tw3i: f32x4, inverse: bool,
+) -> (f32x4, f32x4, f32x4, f32x4, f32x4, f32x4, f32x4, f32x4)
+    ensures {
+        (l : ℕ) → l < 4 →
+            (specs.clane_f32 result.0 l, specs.clane_f32 result.1 l,
+             specs.clane_f32 result.2 l, specs.clane_f32 result.3 l,
+             specs.clane_f32 result.4 l, specs.clane_f32 result.5 l,
+             specs.clane_f32 result.6 l, specs.clane_f32 result.7 l)
+            ≡ specs.bfly4_step32
+                (specs.lane_f32 f0r l) (specs.lane_f32 f0i l)
+                (specs.lane_f32 f1r l) (specs.lane_f32 f1i l)
+                (specs.lane_f32 f2r l) (specs.lane_f32 f2i l)
+                (specs.lane_f32 f3r l) (specs.lane_f32 f3i l)
+                (specs.lane_f32 tw1r l) (specs.lane_f32 tw1i l)
+                (specs.lane_f32 tw2r l) (specs.lane_f32 tw2i l)
+                (specs.lane_f32 tw3r l) (specs.lane_f32 tw3i l)
+                inverse
+    }
+{
+    let (s0r, s0i) = cmul_f32x4(f1r, f1i, tw1r, tw1i);
+    let (s1r, s1i) = cmul_f32x4(f2r, f2i, tw2r, tw2i);
+    let (s2r, s2i) = cmul_f32x4(f3r, f3i, tw3r, tw3i);
+    let s5r = f0r - s1r;
+    let s5i = f0i - s1i;
+    let fpr = f0r + s1r;
+    let fpi = f0i + s1i;
+    let s3r = s0r + s2r;
+    let s3i = s0i + s2i;
+    let s4r = s0r - s2r;
+    let s4i = s0i - s2i;
+    let out0r = fpr + s3r;
+    let out0i = fpi + s3i;
+    let out2r = fpr - s3r;
+    let out2i = fpi - s3i;
+    if inverse {
+        (out0r, out0i, s5r - s4i, s5i + s4r, out2r, out2i, s5r + s4i, s5i - s4r)
+    } else {
+        (out0r, out0i, s5r + s4i, s5i - s4r, out2r, out2i, s5r - s4i, s5i + s4r)
+    }
+}
+
+#[inline(always)]
+pub fn bfly5_scalar(
+    f0r: f32, f0i: f32, f1r: f32, f1i: f32, f2r: f32, f2i: f32, f3r: f32, f3i: f32, f4r: f32, f4i: f32,
+    tw1r: f32, tw1i: f32, tw2r: f32, tw2i: f32, tw3r: f32, tw3i: f32, tw4r: f32, tw4i: f32,
+    yar: f32, yai: f32, ybr: f32, ybi: f32,
+) -> (f32, f32, f32, f32, f32, f32, f32, f32, f32, f32)
+    ensures {
+        (canonicalize result.0, canonicalize result.1, canonicalize result.2, canonicalize result.3,
+         canonicalize result.4, canonicalize result.5, canonicalize result.6, canonicalize result.7,
+         canonicalize result.8, canonicalize result.9)
+        ≡ specs.bfly5_step32 f0r f0i f1r f1i f2r f2i f3r f3i f4r f4i
+            tw1r tw1i tw2r tw2i tw3r tw3i tw4r tw4i yar yai ybr ybi
+    }
+{
+    let (s1r, s1i) = cmul32(f1r, f1i, tw1r, tw1i);
+    let (s2r, s2i) = cmul32(f2r, f2i, tw2r, tw2i);
+    let (s3r, s3i) = cmul32(f3r, f3i, tw3r, tw3i);
+    let (s4r, s4i) = cmul32(f4r, f4i, tw4r, tw4i);
+    let s7r = add32(s1r, s4r);
+    let s7i = add32(s1i, s4i);
+    let s10r = sub32(s1r, s4r);
+    let s10i = sub32(s1i, s4i);
+    let s8r = add32(s2r, s3r);
+    let s8i = add32(s2i, s3i);
+    let s9r = sub32(s2r, s3r);
+    let s9i = sub32(s2i, s3i);
+    let out0r = add32(f0r, add32(s7r, s8r));
+    let out0i = add32(f0i, add32(s7i, s8i));
+    let s5r = add32(add32(f0r, mul32(s7r, yar)), mul32(s8r, ybr));
+    let s5i = add32(add32(f0i, mul32(s7i, yar)), mul32(s8i, ybr));
+    let s6r = add32(mul32(s10i, yai), mul32(s9i, ybi));
+    let s6i = sub32(neg32(mul32(s10r, yai)), mul32(s9r, ybi));
+    let s11r = add32(add32(f0r, mul32(s7r, ybr)), mul32(s8r, yar));
+    let s11i = add32(add32(f0i, mul32(s7i, ybr)), mul32(s8i, yar));
+    let s12r = add32(neg32(mul32(s10i, ybi)), mul32(s9i, yai));
+    let s12i = sub32(mul32(s10r, ybi), mul32(s9r, yai));
+    (
+        out0r, out0i,
+        sub32(s5r, s6r), sub32(s5i, s6i),
+        add32(s11r, s12r), add32(s11i, s12i),
+        sub32(s11r, s12r), sub32(s11i, s12i),
+        add32(s5r, s6r), add32(s5i, s6i),
+    )
+}
+
+#[inline(always)]
+pub fn bfly5_f32x8(
+    f0r: f32x8, f0i: f32x8, f1r: f32x8, f1i: f32x8, f2r: f32x8, f2i: f32x8, f3r: f32x8, f3i: f32x8, f4r: f32x8, f4i: f32x8,
+    tw1r: f32x8, tw1i: f32x8, tw2r: f32x8, tw2i: f32x8, tw3r: f32x8, tw3i: f32x8, tw4r: f32x8, tw4i: f32x8,
+    yar: f32x8, yai: f32x8, ybr: f32x8, ybi: f32x8,
+) -> (f32x8, f32x8, f32x8, f32x8, f32x8, f32x8, f32x8, f32x8, f32x8, f32x8)
+    ensures {
+        (l : ℕ) → l < 8 →
+            (specs.clane_f32 result.0 l, specs.clane_f32 result.1 l,
+             specs.clane_f32 result.2 l, specs.clane_f32 result.3 l,
+             specs.clane_f32 result.4 l, specs.clane_f32 result.5 l,
+             specs.clane_f32 result.6 l, specs.clane_f32 result.7 l,
+             specs.clane_f32 result.8 l, specs.clane_f32 result.9 l)
+            ≡ specs.bfly5_step32
+                (specs.lane_f32 f0r l) (specs.lane_f32 f0i l)
+                (specs.lane_f32 f1r l) (specs.lane_f32 f1i l)
+                (specs.lane_f32 f2r l) (specs.lane_f32 f2i l)
+                (specs.lane_f32 f3r l) (specs.lane_f32 f3i l)
+                (specs.lane_f32 f4r l) (specs.lane_f32 f4i l)
+                (specs.lane_f32 tw1r l) (specs.lane_f32 tw1i l)
+                (specs.lane_f32 tw2r l) (specs.lane_f32 tw2i l)
+                (specs.lane_f32 tw3r l) (specs.lane_f32 tw3i l)
+                (specs.lane_f32 tw4r l) (specs.lane_f32 tw4i l)
+                (specs.lane_f32 yar l) (specs.lane_f32 yai l)
+                (specs.lane_f32 ybr l) (specs.lane_f32 ybi l)
+    }
+{
+    let (s1r, s1i) = cmul_f32x8(f1r, f1i, tw1r, tw1i);
+    let (s2r, s2i) = cmul_f32x8(f2r, f2i, tw2r, tw2i);
+    let (s3r, s3i) = cmul_f32x8(f3r, f3i, tw3r, tw3i);
+    let (s4r, s4i) = cmul_f32x8(f4r, f4i, tw4r, tw4i);
+    let s7r = s1r + s4r;
+    let s7i = s1i + s4i;
+    let s10r = s1r - s4r;
+    let s10i = s1i - s4i;
+    let s8r = s2r + s3r;
+    let s8i = s2i + s3i;
+    let s9r = s2r - s3r;
+    let s9i = s2i - s3i;
+    let out0r = f0r + (s7r + s8r);
+    let out0i = f0i + (s7i + s8i);
+    let s5r = (f0r + s7r * yar) + s8r * ybr;
+    let s5i = (f0i + s7i * yar) + s8i * ybr;
+    let s6r = s10i * yai + s9i * ybi;
+    let s6i = -(s10r * yai) - s9r * ybi;
+    let s11r = (f0r + s7r * ybr) + s8r * yar;
+    let s11i = (f0i + s7i * ybr) + s8i * yar;
+    let s12r = -(s10i * ybi) + s9i * yai;
+    let s12i = s10r * ybi - s9r * yai;
+    (
+        out0r, out0i,
+        s5r - s6r, s5i - s6i,
+        s11r + s12r, s11i + s12i,
+        s11r - s12r, s11i - s12i,
+        s5r + s6r, s5i + s6i,
+    )
+}
+
+#[inline(always)]
+pub fn fftr_step_scalar(
+    fpkr: f32, fpki: f32, fpnkr: f32, fpnki: f32, twr: f32, twi: f32, half: f32,
+) -> (f32, f32, f32, f32)
+    ensures {
+        (canonicalize result.0, canonicalize result.1, canonicalize result.2, canonicalize result.3)
+        ≡ specs.fftr_step32 fpkr fpki fpnkr fpnki twr twi half
+    }
+{
+    let nfpnki = neg32(fpnki);
+    let f1kr = add32(fpkr, fpnkr);
+    let f1ki = add32(fpki, nfpnki);
+    let f2kr = sub32(fpkr, fpnkr);
+    let f2ki = sub32(fpki, nfpnki);
+    let (tw_r, tw_i) = cmul32(f2kr, f2ki, twr, twi);
+    (
+        mul32(add32(f1kr, tw_r), half),
+        mul32(add32(f1ki, tw_i), half),
+        mul32(sub32(f1kr, tw_r), half),
+        mul32(sub32(tw_i, f1ki), half),
+    )
+}
+
+#[inline(always)]
+pub fn fftr_step_f32x8(
+    fpkr: f32x8, fpki: f32x8, fpnkr: f32x8, fpnki: f32x8, twr: f32x8, twi: f32x8, half: f32x8,
+) -> (f32x8, f32x8, f32x8, f32x8)
+    ensures {
+        (l : ℕ) → l < 8 →
+            (specs.clane_f32 result.0 l, specs.clane_f32 result.1 l,
+             specs.clane_f32 result.2 l, specs.clane_f32 result.3 l)
+            ≡ specs.fftr_step32
+                (specs.lane_f32 fpkr l) (specs.lane_f32 fpki l)
+                (specs.lane_f32 fpnkr l) (specs.lane_f32 fpnki l)
+                (specs.lane_f32 twr l) (specs.lane_f32 twi l)
+                (specs.lane_f32 half l)
+    }
+{
+    let nfpnki = -fpnki;
+    let f1kr = fpkr + fpnkr;
+    let f1ki = fpki + nfpnki;
+    let f2kr = fpkr - fpnkr;
+    let f2ki = fpki - nfpnki;
+    let (tw_r, tw_i) = cmul_f32x8(f2kr, f2ki, twr, twi);
+    (
+        (f1kr + tw_r) * half,
+        (f1ki + tw_i) * half,
+        (f1kr - tw_r) * half,
+        (tw_i - f1ki) * half,
+    )
+}
+
+#[inline(always)]
+pub fn fftri_step_scalar(
+    fkr: f32, fki: f32, fnkcr: f32, fnkci: f32, twr: f32, twi: f32, neg_one: f32,
+) -> (f32, f32, f32, f32)
+    ensures {
+        (canonicalize result.0, canonicalize result.1, canonicalize result.2, canonicalize result.3)
+        ≡ specs.fftri_step32 fkr fki fnkcr fnkci twr twi neg_one
+    }
+{
+    let nfnkci = neg32(fnkci);
+    let fekr = add32(fkr, fnkcr);
+    let feki = add32(fki, nfnkci);
+    let tmpr = sub32(fkr, fnkcr);
+    let tmpi = sub32(fki, nfnkci);
+    let (fokr, foki) = cmul32(tmpr, tmpi, twr, twi);
+    (
+        add32(fekr, fokr),
+        add32(feki, foki),
+        sub32(fekr, fokr),
+        mul32(sub32(feki, foki), neg_one),
+    )
+}
+
+#[inline(always)]
+pub fn fftri_step_f32x8(
+    fkr: f32x8, fki: f32x8, fnkcr: f32x8, fnkci: f32x8, twr: f32x8, twi: f32x8, neg_one: f32x8,
+) -> (f32x8, f32x8, f32x8, f32x8)
+    ensures {
+        (l : ℕ) → l < 8 →
+            (specs.clane_f32 result.0 l, specs.clane_f32 result.1 l,
+             specs.clane_f32 result.2 l, specs.clane_f32 result.3 l)
+            ≡ specs.fftri_step32
+                (specs.lane_f32 fkr l) (specs.lane_f32 fki l)
+                (specs.lane_f32 fnkcr l) (specs.lane_f32 fnkci l)
+                (specs.lane_f32 twr l) (specs.lane_f32 twi l)
+                (specs.lane_f32 neg_one l)
+    }
+{
+    let nfnkci = -fnkci;
+    let fekr = fkr + fnkcr;
+    let feki = fki + nfnkci;
+    let tmpr = fkr - fnkcr;
+    let tmpi = fki - nfnkci;
+    let (fokr, foki) = cmul_f32x8(tmpr, tmpi, twr, twi);
+    (
+        fekr + fokr,
+        feki + foki,
+        fekr - fokr,
+        (feki - foki) * neg_one,
+    )
+}
+
+// ============================================================================
+// Split-complex f32 SIMD stage runners (zero bounds checks in inner loops)
+// ============================================================================
+
+#[inline(always)]
+fn stage_bfly2_split(
+    re: &mut [f32],
+    im: &mut [f32],
+    tw_r: &[f32],
+    tw_i: &[f32],
+    n: usize,
+    m: usize,
+)
+    requires {
+        (1 ≤ m) × (2 * m ≤ n)
+        × (length re.old ≡ n) × (length im.old ≡ n)
+        × (m ≤ length tw_r.now) × (m ≤ length tw_i.now)
+    }
+    ensures { (length re.new ≡ n) × (length im.new ≡ n) }
+{
+    if m == 1 && n >= 16 {
+        let vr = f32x8::splat(tw_r[0]);
+        let vi = f32x8::splat(tw_i[0]);
+        let mut base: usize = 0;
+        while base + 16 <= n {
+            let r0 = unsafe { f32x8::from_slice_unchecked(re.split_at(base).1) };
+            let r1 = unsafe { f32x8::from_slice_unchecked(re.split_at(base + 8).1) };
+            let i0 = unsafe { f32x8::from_slice_unchecked(im.split_at(base).1) };
+            let i1 = unsafe { f32x8::from_slice_unchecked(im.split_at(base + 8).1) };
+            let (f0r, f1r) = r0.deinterleave(r1);
+            let (f0i, f1i) = i0.deinterleave(i1);
+            let (o0r, o0i, o1r, o1i) = bfly2_f32x8(f0r, f0i, f1r, f1i, vr, vi);
+            let (or0, or1) = o0r.interleave(o1r);
+            let (oi0, oi1) = o0i.interleave(o1i);
+            unsafe { or0.copy_to_slice_unchecked(re.split_at_mut(base).1) };
+            unsafe { or1.copy_to_slice_unchecked(re.split_at_mut(base + 8).1) };
+            unsafe { oi0.copy_to_slice_unchecked(im.split_at_mut(base).1) };
+            unsafe { oi1.copy_to_slice_unchecked(im.split_at_mut(base + 8).1) };
+            base += 16;
+        }
+        while base + 2 <= n {
+            let (o0r, o0i, o1r, o1i) =
+                bfly2_scalar(re[base], im[base], re[base + 1], im[base + 1], tw_r[0], tw_i[0]);
+            re[base] = o0r;
+            im[base] = o0i;
+            re[base + 1] = o1r;
+            im[base + 1] = o1i;
+            base += 2;
+        }
+        return;
+    }
+    let step = 2 * m;
+    let mut base: usize = 0;
+    while base <= n - step {
+        let (_, rf) = re.split_at_mut(base);
+        let (r0, rrest) = rf.split_at_mut(m);
+        let (r1, _) = rrest.split_at_mut(m);
+        let (_, imf) = im.split_at_mut(base);
+        let (i0, irest) = imf.split_at_mut(m);
+        let (i1, _) = irest.split_at_mut(m);
+        let mut k: usize = 0;
+        while k + 8 <= m {
+            let f0r = unsafe { f32x8::from_slice_unchecked(r0.split_at(k).1) };
+            let f0i = unsafe { f32x8::from_slice_unchecked(i0.split_at(k).1) };
+            let f1r = unsafe { f32x8::from_slice_unchecked(r1.split_at(k).1) };
+            let f1i = unsafe { f32x8::from_slice_unchecked(i1.split_at(k).1) };
+            let wr = unsafe { f32x8::from_slice_unchecked(tw_r.split_at(k).1) };
+            let wi = unsafe { f32x8::from_slice_unchecked(tw_i.split_at(k).1) };
+            let (o0r, o0i, o1r, o1i) = bfly2_f32x8(f0r, f0i, f1r, f1i, wr, wi);
+            unsafe { o0r.copy_to_slice_unchecked(r0.split_at_mut(k).1) };
+            unsafe { o0i.copy_to_slice_unchecked(i0.split_at_mut(k).1) };
+            unsafe { o1r.copy_to_slice_unchecked(r1.split_at_mut(k).1) };
+            unsafe { o1i.copy_to_slice_unchecked(i1.split_at_mut(k).1) };
+            k += 8;
+        }
+        while k < m {
+            let (o0r, o0i, o1r, o1i) = bfly2_scalar(r0[k], i0[k], r1[k], i1[k], tw_r[k], tw_i[k]);
+            r0[k] = o0r;
+            i0[k] = o0i;
+            r1[k] = o1r;
+            i1[k] = o1i;
+            k += 1;
+        }
+        base += step;
+    }
+}
+
+#[inline(always)]
+fn stage_bfly3_split(
+    re: &mut [f32],
+    im: &mut [f32],
+    tw1_r: &[f32],
+    tw1_i: &[f32],
+    tw2_r: &[f32],
+    tw2_i: &[f32],
+    epi3i: f32,
+    n: usize,
+    m: usize,
+)
+    requires {
+        (1 ≤ m) × (3 * m ≤ n)
+        × (length re.old ≡ n) × (length im.old ≡ n)
+        × (m ≤ length tw1_r.now) × (m ≤ length tw1_i.now)
+        × (m ≤ length tw2_r.now) × (m ≤ length tw2_i.now)
+    }
+    ensures { (length re.new ≡ n) × (length im.new ≡ n) }
+{
+    let step = 3 * m;
+    let vepi = f32x8::splat(epi3i);
+    let vhalf = f32x8::splat(0.5);
+    let mut base: usize = 0;
+    while base <= n - step {
+        let (_, rf) = re.split_at_mut(base);
+        let (r0, rr1) = rf.split_at_mut(m);
+        let (r1, rr2) = rr1.split_at_mut(m);
+        let (r2, _) = rr2.split_at_mut(m);
+        let (_, imf) = im.split_at_mut(base);
+        let (i0, ir1) = imf.split_at_mut(m);
+        let (i1, ir2) = ir1.split_at_mut(m);
+        let (i2, _) = ir2.split_at_mut(m);
+        let mut k: usize = 0;
+        while k + 8 <= m {
+            let f0r = unsafe { f32x8::from_slice_unchecked(r0.split_at(k).1) };
+            let f0i = unsafe { f32x8::from_slice_unchecked(i0.split_at(k).1) };
+            let f1r = unsafe { f32x8::from_slice_unchecked(r1.split_at(k).1) };
+            let f1i = unsafe { f32x8::from_slice_unchecked(i1.split_at(k).1) };
+            let f2r = unsafe { f32x8::from_slice_unchecked(r2.split_at(k).1) };
+            let f2i = unsafe { f32x8::from_slice_unchecked(i2.split_at(k).1) };
+            let w1r = unsafe { f32x8::from_slice_unchecked(tw1_r.split_at(k).1) };
+            let w1i = unsafe { f32x8::from_slice_unchecked(tw1_i.split_at(k).1) };
+            let w2r = unsafe { f32x8::from_slice_unchecked(tw2_r.split_at(k).1) };
+            let w2i = unsafe { f32x8::from_slice_unchecked(tw2_i.split_at(k).1) };
+            let (o0r, o0i, o1r, o1i, o2r, o2i) =
+                bfly3_f32x8(f0r, f0i, f1r, f1i, f2r, f2i, w1r, w1i, w2r, w2i, vepi, vhalf);
+            unsafe { o0r.copy_to_slice_unchecked(r0.split_at_mut(k).1) };
+            unsafe { o0i.copy_to_slice_unchecked(i0.split_at_mut(k).1) };
+            unsafe { o1r.copy_to_slice_unchecked(r1.split_at_mut(k).1) };
+            unsafe { o1i.copy_to_slice_unchecked(i1.split_at_mut(k).1) };
+            unsafe { o2r.copy_to_slice_unchecked(r2.split_at_mut(k).1) };
+            unsafe { o2i.copy_to_slice_unchecked(i2.split_at_mut(k).1) };
+            k += 8;
+        }
+        while k < m {
+            let (o0r, o0i, o1r, o1i, o2r, o2i) = bfly3_scalar(
+                r0[k], i0[k], r1[k], i1[k], r2[k], i2[k],
+                tw1_r[k], tw1_i[k], tw2_r[k], tw2_i[k], epi3i, 0.5,
+            );
+            r0[k] = o0r;
+            i0[k] = o0i;
+            r1[k] = o1r;
+            i1[k] = o1i;
+            r2[k] = o2r;
+            i2[k] = o2i;
+            k += 1;
+        }
+        base += step;
+    }
+}
+
+#[inline(always)]
+fn stage_bfly4_split(
+    re: &mut [f32],
+    im: &mut [f32],
+    tw_r: &[f32],
+    tw_i: &[f32],
+    n: usize,
+    m: usize,
+    inverse: bool,
+)
+    requires {
+        (1 ≤ m) × (4 * m ≤ n)
+        × (length re.old ≡ n) × (length im.old ≡ n)
+        × (3 * m ≤ length tw_r.now) × (3 * m ≤ length tw_i.now)
+    }
+    ensures { (length re.new ≡ n) × (length im.new ≡ n) }
+{
+    if m == 1 && n >= 32 {
+        let v1r = f32x8::splat(tw_r[0]);
+        let v1i = f32x8::splat(tw_i[0]);
+        let v2r = f32x8::splat(tw_r[1]);
+        let v2i = f32x8::splat(tw_i[1]);
+        let v3r = f32x8::splat(tw_r[2]);
+        let v3i = f32x8::splat(tw_i[2]);
+        let mut base: usize = 0;
+        while base + 32 <= n {
+            let vr0 = unsafe { f32x8::from_slice_unchecked(re.split_at(base).1) };
+            let vr1 = unsafe { f32x8::from_slice_unchecked(re.split_at(base + 8).1) };
+            let vr2 = unsafe { f32x8::from_slice_unchecked(re.split_at(base + 16).1) };
+            let vr3 = unsafe { f32x8::from_slice_unchecked(re.split_at(base + 24).1) };
+            let vi0 = unsafe { f32x8::from_slice_unchecked(im.split_at(base).1) };
+            let vi1 = unsafe { f32x8::from_slice_unchecked(im.split_at(base + 8).1) };
+            let vi2 = unsafe { f32x8::from_slice_unchecked(im.split_at(base + 16).1) };
+            let vi3 = unsafe { f32x8::from_slice_unchecked(im.split_at(base + 24).1) };
+            let (er01, or01) = vr0.deinterleave(vr1);
+            let (er23, or23) = vr2.deinterleave(vr3);
+            let (f0r, f2r) = er01.deinterleave(er23);
+            let (f1r, f3r) = or01.deinterleave(or23);
+            let (ei01, oi01) = vi0.deinterleave(vi1);
+            let (ei23, oi23) = vi2.deinterleave(vi3);
+            let (f0i, f2i) = ei01.deinterleave(ei23);
+            let (f1i, f3i) = oi01.deinterleave(oi23);
+            let (o0r, o0i, o1r, o1i, o2r, o2i, o3r, o3i) =
+                bfly4_f32x8(f0r, f0i, f1r, f1i, f2r, f2i, f3r, f3i, v1r, v1i, v2r, v2i, v3r, v3i, inverse);
+            let (aer01, aer23) = o0r.interleave(o2r);
+            let (aor01, aor23) = o1r.interleave(o3r);
+            let (ovr0, ovr1) = aer01.interleave(aor01);
+            let (ovr2, ovr3) = aer23.interleave(aor23);
+            let (aei01, aei23) = o0i.interleave(o2i);
+            let (aoi01, aoi23) = o1i.interleave(o3i);
+            let (ovi0, ovi1) = aei01.interleave(aoi01);
+            let (ovi2, ovi3) = aei23.interleave(aoi23);
+            unsafe { ovr0.copy_to_slice_unchecked(re.split_at_mut(base).1) };
+            unsafe { ovr1.copy_to_slice_unchecked(re.split_at_mut(base + 8).1) };
+            unsafe { ovr2.copy_to_slice_unchecked(re.split_at_mut(base + 16).1) };
+            unsafe { ovr3.copy_to_slice_unchecked(re.split_at_mut(base + 24).1) };
+            unsafe { ovi0.copy_to_slice_unchecked(im.split_at_mut(base).1) };
+            unsafe { ovi1.copy_to_slice_unchecked(im.split_at_mut(base + 8).1) };
+            unsafe { ovi2.copy_to_slice_unchecked(im.split_at_mut(base + 16).1) };
+            unsafe { ovi3.copy_to_slice_unchecked(im.split_at_mut(base + 24).1) };
+            base += 32;
+        }
+        while base + 4 <= n {
+            let (o0r, o0i, o1r, o1i, o2r, o2i, o3r, o3i) = bfly4_scalar(
+                re[base], im[base], re[base + 1], im[base + 1],
+                re[base + 2], im[base + 2], re[base + 3], im[base + 3],
+                tw_r[0], tw_i[0], tw_r[1], tw_i[1], tw_r[2], tw_i[2], inverse,
+            );
+            re[base] = o0r; im[base] = o0i;
+            re[base + 1] = o1r; im[base + 1] = o1i;
+            re[base + 2] = o2r; im[base + 2] = o2i;
+            re[base + 3] = o3r; im[base + 3] = o3i;
+            base += 4;
+        }
+        return;
+    }
+    if m == 4 {
+        let w1r = unsafe { f32x4::from_slice_unchecked(tw_r) };
+        let w1i = unsafe { f32x4::from_slice_unchecked(tw_i) };
+        let w2r = unsafe { f32x4::from_slice_unchecked(tw_r.split_at(4).1) };
+        let w2i = unsafe { f32x4::from_slice_unchecked(tw_i.split_at(4).1) };
+        let w3r = unsafe { f32x4::from_slice_unchecked(tw_r.split_at(8).1) };
+        let w3i = unsafe { f32x4::from_slice_unchecked(tw_i.split_at(8).1) };
+        let mut base: usize = 0;
+        while base + 16 <= n {
+            let f0r = unsafe { f32x4::from_slice_unchecked(re.split_at(base).1) };
+            let f1r = unsafe { f32x4::from_slice_unchecked(re.split_at(base + 4).1) };
+            let f2r = unsafe { f32x4::from_slice_unchecked(re.split_at(base + 8).1) };
+            let f3r = unsafe { f32x4::from_slice_unchecked(re.split_at(base + 12).1) };
+            let f0i = unsafe { f32x4::from_slice_unchecked(im.split_at(base).1) };
+            let f1i = unsafe { f32x4::from_slice_unchecked(im.split_at(base + 4).1) };
+            let f2i = unsafe { f32x4::from_slice_unchecked(im.split_at(base + 8).1) };
+            let f3i = unsafe { f32x4::from_slice_unchecked(im.split_at(base + 12).1) };
+            let (o0r, o0i, o1r, o1i, o2r, o2i, o3r, o3i) =
+                bfly4_f32x4(f0r, f0i, f1r, f1i, f2r, f2i, f3r, f3i, w1r, w1i, w2r, w2i, w3r, w3i, inverse);
+            unsafe { o0r.copy_to_slice_unchecked(re.split_at_mut(base).1) };
+            unsafe { o1r.copy_to_slice_unchecked(re.split_at_mut(base + 4).1) };
+            unsafe { o2r.copy_to_slice_unchecked(re.split_at_mut(base + 8).1) };
+            unsafe { o3r.copy_to_slice_unchecked(re.split_at_mut(base + 12).1) };
+            unsafe { o0i.copy_to_slice_unchecked(im.split_at_mut(base).1) };
+            unsafe { o1i.copy_to_slice_unchecked(im.split_at_mut(base + 4).1) };
+            unsafe { o2i.copy_to_slice_unchecked(im.split_at_mut(base + 8).1) };
+            unsafe { o3i.copy_to_slice_unchecked(im.split_at_mut(base + 12).1) };
+            base += 16;
+        }
+        return;
+    }
+    let m2 = 2 * m;
+    let m3 = 3 * m;
+    let step = 4 * m;
+    let mut base: usize = 0;
+    while base <= n - step {
+        let (_, rf) = re.split_at_mut(base);
+        let (rb, _) = rf.split_at_mut(step);
+        let (_, imf) = im.split_at_mut(base);
+        let (ib, _) = imf.split_at_mut(step);
+        let mut k: usize = 0;
+        while k + 8 <= m {
+            let f0r = unsafe { f32x8::from_slice_unchecked(rb.split_at(k).1) };
+            let f0i = unsafe { f32x8::from_slice_unchecked(ib.split_at(k).1) };
+            let f1r = unsafe { f32x8::from_slice_unchecked(rb.split_at(m + k).1) };
+            let f1i = unsafe { f32x8::from_slice_unchecked(ib.split_at(m + k).1) };
+            let f2r = unsafe { f32x8::from_slice_unchecked(rb.split_at(m2 + k).1) };
+            let f2i = unsafe { f32x8::from_slice_unchecked(ib.split_at(m2 + k).1) };
+            let f3r = unsafe { f32x8::from_slice_unchecked(rb.split_at(m3 + k).1) };
+            let f3i = unsafe { f32x8::from_slice_unchecked(ib.split_at(m3 + k).1) };
+            let w1r = unsafe { f32x8::from_slice_unchecked(tw_r.split_at(k).1) };
+            let w1i = unsafe { f32x8::from_slice_unchecked(tw_i.split_at(k).1) };
+            let w2r = unsafe { f32x8::from_slice_unchecked(tw_r.split_at(m + k).1) };
+            let w2i = unsafe { f32x8::from_slice_unchecked(tw_i.split_at(m + k).1) };
+            let w3r = unsafe { f32x8::from_slice_unchecked(tw_r.split_at(m2 + k).1) };
+            let w3i = unsafe { f32x8::from_slice_unchecked(tw_i.split_at(m2 + k).1) };
+            let (o0r, o0i, o1r, o1i, o2r, o2i, o3r, o3i) =
+                bfly4_f32x8(f0r, f0i, f1r, f1i, f2r, f2i, f3r, f3i, w1r, w1i, w2r, w2i, w3r, w3i, inverse);
+            unsafe { o0r.copy_to_slice_unchecked(rb.split_at_mut(k).1) };
+            unsafe { o0i.copy_to_slice_unchecked(ib.split_at_mut(k).1) };
+            unsafe { o1r.copy_to_slice_unchecked(rb.split_at_mut(m + k).1) };
+            unsafe { o1i.copy_to_slice_unchecked(ib.split_at_mut(m + k).1) };
+            unsafe { o2r.copy_to_slice_unchecked(rb.split_at_mut(m2 + k).1) };
+            unsafe { o2i.copy_to_slice_unchecked(ib.split_at_mut(m2 + k).1) };
+            unsafe { o3r.copy_to_slice_unchecked(rb.split_at_mut(m3 + k).1) };
+            unsafe { o3i.copy_to_slice_unchecked(ib.split_at_mut(m3 + k).1) };
+            k += 8;
+        }
+        while k < m {
+            let (o0r, o0i, o1r, o1i, o2r, o2i, o3r, o3i) = bfly4_scalar(
+                rb[k], ib[k], rb[m + k], ib[m + k], rb[m2 + k], ib[m2 + k], rb[m3 + k], ib[m3 + k],
+                tw_r[k], tw_i[k], tw_r[m + k], tw_i[m + k], tw_r[m2 + k], tw_i[m2 + k], inverse,
+            );
+            rb[k] = o0r; ib[k] = o0i;
+            rb[m + k] = o1r; ib[m + k] = o1i;
+            rb[m2 + k] = o2r; ib[m2 + k] = o2i;
+            rb[m3 + k] = o3r; ib[m3 + k] = o3i;
+            k += 1;
+        }
+        base += step;
+    }
+}
+
+#[inline(always)]
+fn stage_bfly5_split(
+    re: &mut [f32],
+    im: &mut [f32],
+    tw1_r: &[f32], tw1_i: &[f32],
+    tw2_r: &[f32], tw2_i: &[f32],
+    tw3_r: &[f32], tw3_i: &[f32],
+    tw4_r: &[f32], tw4_i: &[f32],
+    yar: f32, yai: f32, ybr: f32, ybi: f32,
+    n: usize,
+    m: usize,
+)
+    requires {
+        (1 ≤ m) × (5 * m ≤ n)
+        × (length re.old ≡ n) × (length im.old ≡ n)
+        × (m ≤ length tw1_r.now) × (m ≤ length tw1_i.now)
+        × (m ≤ length tw2_r.now) × (m ≤ length tw2_i.now)
+        × (m ≤ length tw3_r.now) × (m ≤ length tw3_i.now)
+        × (m ≤ length tw4_r.now) × (m ≤ length tw4_i.now)
+    }
+    ensures { (length re.new ≡ n) × (length im.new ≡ n) }
+{
+    let step = 5 * m;
+    let vyar = f32x8::splat(yar);
+    let vyai = f32x8::splat(yai);
+    let vybr = f32x8::splat(ybr);
+    let vybi = f32x8::splat(ybi);
+    let mut base: usize = 0;
+    while base <= n - step {
+        let (_, rf) = re.split_at_mut(base);
+        let (r0, rr1) = rf.split_at_mut(m);
+        let (r1, rr2) = rr1.split_at_mut(m);
+        let (r2, rr3) = rr2.split_at_mut(m);
+        let (r3, rr4) = rr3.split_at_mut(m);
+        let (r4, _) = rr4.split_at_mut(m);
+        let (_, imf) = im.split_at_mut(base);
+        let (i0, ir1) = imf.split_at_mut(m);
+        let (i1, ir2) = ir1.split_at_mut(m);
+        let (i2, ir3) = ir2.split_at_mut(m);
+        let (i3, ir4) = ir3.split_at_mut(m);
+        let (i4, _) = ir4.split_at_mut(m);
+        let mut k: usize = 0;
+        while k + 8 <= m {
+            let f0r = unsafe { f32x8::from_slice_unchecked(r0.split_at(k).1) };
+            let f0i = unsafe { f32x8::from_slice_unchecked(i0.split_at(k).1) };
+            let f1r = unsafe { f32x8::from_slice_unchecked(r1.split_at(k).1) };
+            let f1i = unsafe { f32x8::from_slice_unchecked(i1.split_at(k).1) };
+            let f2r = unsafe { f32x8::from_slice_unchecked(r2.split_at(k).1) };
+            let f2i = unsafe { f32x8::from_slice_unchecked(i2.split_at(k).1) };
+            let f3r = unsafe { f32x8::from_slice_unchecked(r3.split_at(k).1) };
+            let f3i = unsafe { f32x8::from_slice_unchecked(i3.split_at(k).1) };
+            let f4r = unsafe { f32x8::from_slice_unchecked(r4.split_at(k).1) };
+            let f4i = unsafe { f32x8::from_slice_unchecked(i4.split_at(k).1) };
+            let w1r = unsafe { f32x8::from_slice_unchecked(tw1_r.split_at(k).1) };
+            let w1i = unsafe { f32x8::from_slice_unchecked(tw1_i.split_at(k).1) };
+            let w2r = unsafe { f32x8::from_slice_unchecked(tw2_r.split_at(k).1) };
+            let w2i = unsafe { f32x8::from_slice_unchecked(tw2_i.split_at(k).1) };
+            let w3r = unsafe { f32x8::from_slice_unchecked(tw3_r.split_at(k).1) };
+            let w3i = unsafe { f32x8::from_slice_unchecked(tw3_i.split_at(k).1) };
+            let w4r = unsafe { f32x8::from_slice_unchecked(tw4_r.split_at(k).1) };
+            let w4i = unsafe { f32x8::from_slice_unchecked(tw4_i.split_at(k).1) };
+            let (o0r, o0i, o1r, o1i, o2r, o2i, o3r, o3i, o4r, o4i) = bfly5_f32x8(
+                f0r, f0i, f1r, f1i, f2r, f2i, f3r, f3i, f4r, f4i,
+                w1r, w1i, w2r, w2i, w3r, w3i, w4r, w4i, vyar, vyai, vybr, vybi,
+            );
+            unsafe { o0r.copy_to_slice_unchecked(r0.split_at_mut(k).1) };
+            unsafe { o0i.copy_to_slice_unchecked(i0.split_at_mut(k).1) };
+            unsafe { o1r.copy_to_slice_unchecked(r1.split_at_mut(k).1) };
+            unsafe { o1i.copy_to_slice_unchecked(i1.split_at_mut(k).1) };
+            unsafe { o2r.copy_to_slice_unchecked(r2.split_at_mut(k).1) };
+            unsafe { o2i.copy_to_slice_unchecked(i2.split_at_mut(k).1) };
+            unsafe { o3r.copy_to_slice_unchecked(r3.split_at_mut(k).1) };
+            unsafe { o3i.copy_to_slice_unchecked(i3.split_at_mut(k).1) };
+            unsafe { o4r.copy_to_slice_unchecked(r4.split_at_mut(k).1) };
+            unsafe { o4i.copy_to_slice_unchecked(i4.split_at_mut(k).1) };
+            k += 8;
+        }
+        while k < m {
+            let (o0r, o0i, o1r, o1i, o2r, o2i, o3r, o3i, o4r, o4i) = bfly5_scalar(
+                r0[k], i0[k], r1[k], i1[k], r2[k], i2[k], r3[k], i3[k], r4[k], i4[k],
+                tw1_r[k], tw1_i[k], tw2_r[k], tw2_i[k], tw3_r[k], tw3_i[k], tw4_r[k], tw4_i[k],
+                yar, yai, ybr, ybi,
+            );
+            r0[k] = o0r; i0[k] = o0i;
+            r1[k] = o1r; i1[k] = o1i;
+            r2[k] = o2r; i2[k] = o2i;
+            r3[k] = o3r; i3[k] = o3i;
+            r4[k] = o4r; i4[k] = o4i;
+            k += 1;
+        }
+        base += step;
+    }
+}
+
+#[inline(always)]
+fn stage_bfly_generic_split(
+    re: &mut [f32],
+    im: &mut [f32],
+    base_tw_r: &[f32],
+    base_tw_i: &[f32],
+    n: usize,
+    m: usize,
+    p: usize,
+    fstride: usize,
+)
+    requires {
+        (1 ≤ m) × (1 ≤ p) × (p ≤ types.MAX_GENERIC_P)
+        × (length re.old ≡ n) × (length im.old ≡ n)
+        × (n ≤ length base_tw_r.now) × (n ≤ length base_tw_i.now)
+    }
+    ensures { (length re.new ≡ n) × (length im.new ≡ n) }
+{
+    let step = p.saturating_mul(m);
+    if step == 0 || step > n || n == 0 {
+        return;
+    }
+    let mut sr = [0.0f32; MAX_GENERIC_P];
+    let mut si = [0.0f32; MAX_GENERIC_P];
+    let mut base: usize = 0;
+    while base <= n - step {
+        let mut u: usize = 0;
+        while u < m {
+            let mut q1: usize = 0;
+            let mut k: usize = u;
+            while q1 < p {
+                let idx = base.saturating_add(k);
+                if idx >= n {
+                    return;
+                }
+                sr[q1] = re[idx];
+                si[q1] = im[idx];
+                q1 += 1;
+                if q1 < p {
+                    k = k.saturating_add(m);
+                }
+            }
+            q1 = 0;
+            k = u;
+            while q1 < p {
+                let idx = base.saturating_add(k);
+                if idx >= n {
+                    return;
+                }
+                let mut acc_r = sr[0];
+                let mut acc_i = si[0];
+                let tw_step = fstride.saturating_mul(k);
+                let mut twidx: usize = 0;
+                let mut q: usize = 1;
+                while q < p {
+                    twidx = twidx.saturating_add(tw_step);
+                    if twidx >= n {
+                        twidx -= n;
+                    }
+                    if twidx >= n {
+                        twidx %= n;
+                    }
+                    let (pr, pi) = cmul32(sr[q], si[q], base_tw_r[twidx], base_tw_i[twidx]);
+                    acc_r = add32(acc_r, pr);
+                    acc_i = add32(acc_i, pi);
+                    q += 1;
+                }
+                re[idx] = acc_r;
+                im[idx] = acc_i;
+                q1 += 1;
+                if q1 < p {
+                    k = k.saturating_add(m);
+                }
+            }
+            u += 1;
+        }
+        base += step;
+    }
+}
+
+#[inline(always)]
+fn run_stages_f32(
+    re: &mut [f32],
+    im: &mut [f32],
+    stage_p: &[usize],
+    stage_m: &[usize],
+    stage_fstride: &[usize],
+    stage_tw_off: &[usize],
+    stage_tw_re: &[f32],
+    stage_tw_im: &[f32],
+    base_tw_re: &[f32],
+    base_tw_im: &[f32],
+    n: usize,
+    inverse: bool,
+)
+    requires {
+        (1 ≤ n)
+        × (length re.old ≡ n) × (length im.old ≡ n)
+        × (n ≤ length base_tw_re.now) × (n ≤ length base_tw_im.now)
+    }
+    ensures { (length re.new ≡ n) × (length im.new ≡ n) }
+{
+    let nstages = stage_p.len();
+    if stage_m.len() < nstages || stage_fstride.len() < nstages || stage_tw_off.len() < nstages {
+        return;
+    }
+    let stw_len = stage_tw_re.len();
+    if stage_tw_im.len() < stw_len {
+        return;
+    }
+    let mut s: usize = 0;
+    while s < nstages {
+        let p = stage_p[s];
+        let m = stage_m[s];
+        let fstride = stage_fstride[s];
+        let off = stage_tw_off[s];
+        if m == 0 || p == 0 {
+            return;
+        }
+        if p == 2 {
+            if m <= n / 2 && off <= stw_len && m <= stw_len - off {
+                let tw_r = stage_tw_re.split_at(off).1;
+                let tw_i = stage_tw_im.split_at(off).1;
+                stage_bfly2_split(re, im, tw_r, tw_i, n, m);
+            }
+        } else if p == 3 {
+            let need = m.saturating_mul(2);
+            let epi_idx = fstride.saturating_mul(m);
+            if m <= n / 3 && off <= stw_len && need <= stw_len - off && epi_idx < n {
+                let tw1_r = stage_tw_re.split_at(off).1;
+                let tw1_i = stage_tw_im.split_at(off).1;
+                let tw2_r = stage_tw_re.split_at(off + m).1;
+                let tw2_i = stage_tw_im.split_at(off + m).1;
+                stage_bfly3_split(re, im, tw1_r, tw1_i, tw2_r, tw2_i, base_tw_im[epi_idx], n, m);
+            }
+        } else if p == 4 {
+            let need = m.saturating_mul(3);
+            if m <= n / 4 && off <= stw_len && need <= stw_len - off {
+                let tw_r = stage_tw_re.split_at(off).1;
+                let tw_i = stage_tw_im.split_at(off).1;
+                stage_bfly4_split(re, im, tw_r, tw_i, n, m, inverse);
+            }
+        } else if p == 5 {
+            let need = m.saturating_mul(4);
+            let ya_idx = fstride.saturating_mul(m);
+            let yb_idx = ya_idx.saturating_mul(2);
+            if m <= n / 5 && off <= stw_len && need <= stw_len - off && ya_idx < n && yb_idx < n {
+                let tw1_r = stage_tw_re.split_at(off).1;
+                let tw1_i = stage_tw_im.split_at(off).1;
+                let tw2_r = stage_tw_re.split_at(off + m).1;
+                let tw2_i = stage_tw_im.split_at(off + m).1;
+                let tw3_r = stage_tw_re.split_at(off + 2 * m).1;
+                let tw3_i = stage_tw_im.split_at(off + 2 * m).1;
+                let tw4_r = stage_tw_re.split_at(off + 3 * m).1;
+                let tw4_i = stage_tw_im.split_at(off + 3 * m).1;
+                stage_bfly5_split(
+                    re, im,
+                    tw1_r, tw1_i, tw2_r, tw2_i, tw3_r, tw3_i, tw4_r, tw4_i,
+                    base_tw_re[ya_idx], base_tw_im[ya_idx],
+                    base_tw_re[yb_idx], base_tw_im[yb_idx],
+                    n, m,
+                );
+            }
+        } else if p <= MAX_GENERIC_P {
+            stage_bfly_generic_split(re, im, base_tw_re, base_tw_im, n, m, p, fstride);
+        }
+        s += 1;
+    }
+}
+
+#[inline(always)]
+fn fft_f32_with_scratch(
+    fin: &[[f32; 2]],
+    fout: &mut [[f32; 2]],
+    in_stride: usize,
+    perm: &[usize],
+    stage_p: &[usize],
+    stage_m: &[usize],
+    stage_fstride: &[usize],
+    stage_tw_off: &[usize],
+    stage_tw_re: &[f32],
+    stage_tw_im: &[f32],
+    base_tw_re: &[f32],
+    base_tw_im: &[f32],
+    re: &mut [f32],
+    im: &mut [f32],
+    n: usize,
+    inverse: bool,
+)
+    requires {
+        (1 ≤ n)
+        × (length fout.old ≡ n) × (length re.old ≡ n) × (length im.old ≡ n)
+        × (n ≤ length perm.now)
+        × (n ≤ length base_tw_re.now) × (n ≤ length base_tw_im.now)
+    }
+    ensures { (length fout.new ≡ n) × (length re.new ≡ n) × (length im.new ≡ n) }
+{
+    let fin_len = fin.len();
+    let mut i: usize = 0;
+    while i < n {
+        let src = perm[i].saturating_mul(in_stride);
+        if src < fin_len {
+            let [x, y] = fin[src];
+            re[i] = x;
+            im[i] = y;
+        }
+        i += 1;
+    }
+    run_stages_f32(
+        re, im, stage_p, stage_m, stage_fstride, stage_tw_off,
+        stage_tw_re, stage_tw_im, base_tw_re, base_tw_im, n, inverse,
+    );
+    let mut k: usize = 0;
+    while k < n {
+        fout[k] = [re[k], im[k]];
+        k += 1;
+    }
+}
+
+// ============================================================================
+// Public coarse-grained f32 whole-FFT, batch, real-FFT, and 2D-FFT entry points
+// ============================================================================
+
+pub fn opt_fft_f32(
+    fin: &[[f32; 2]],
+    fout: &mut [[f32; 2]],
+    in_stride: usize,
+    perm: &[usize],
+    stage_p: &[usize],
+    stage_m: &[usize],
+    stage_fstride: &[usize],
+    stage_tw_off: &[usize],
+    stage_tw_re: &[f32],
+    stage_tw_im: &[f32],
+    base_tw_re: &[f32],
+    base_tw_im: &[f32],
+    inverse: bool,
+)
+    ensures size { length fout.new ≡ length fout.old }
+{
+    let n = fout.len();
+    if n == 0 || n > MAX_STACK_N || perm.len() < n || base_tw_re.len() < n || base_tw_im.len() < n {
+        return;
+    }
+    let mut re_buf = [0.0f32; MAX_STACK_N];
+    let mut im_buf = [0.0f32; MAX_STACK_N];
+    let (re, _) = re_buf.as_mut_slice().split_at_mut(n);
+    let (im, _) = im_buf.as_mut_slice().split_at_mut(n);
+    fft_f32_with_scratch(
+        fin, fout, in_stride, perm, stage_p, stage_m, stage_fstride, stage_tw_off,
+        stage_tw_re, stage_tw_im, base_tw_re, base_tw_im, re, im, n, inverse,
+    );
+}
+
+pub fn opt_fft_f32_batch(
+    fin: &[[f32; 2]],
+    fout: &mut [[f32; 2]],
+    frames: usize,
+    n: usize,
+    perm: &[usize],
+    stage_p: &[usize],
+    stage_m: &[usize],
+    stage_fstride: &[usize],
+    stage_tw_off: &[usize],
+    stage_tw_re: &[f32],
+    stage_tw_im: &[f32],
+    base_tw_re: &[f32],
+    base_tw_im: &[f32],
+    inverse: bool,
+)
+    ensures size { length fout.new ≡ length fout.old }
+{
+    if n == 0 || n > MAX_STACK_N || frames == 0 {
+        return;
+    }
+    let total = frames.saturating_mul(n);
+    if fin.len() < total || fout.len() < total || perm.len() < n || base_tw_re.len() < n || base_tw_im.len() < n {
+        return;
+    }
+    let mut re_buf = [0.0f32; MAX_STACK_N];
+    let mut im_buf = [0.0f32; MAX_STACK_N];
+    let (re, _) = re_buf.as_mut_slice().split_at_mut(n);
+    let (im, _) = im_buf.as_mut_slice().split_at_mut(n);
+    let mut f: usize = 0;
+    while f < frames {
+        let off = f.saturating_mul(n);
+        if off <= fin.len() - n && off <= fout.len() - n {
+            let fin_frame = fin.split_at(off).1.split_at(n).0;
+            let (_, fout_rest) = fout.split_at_mut(off);
+            let (fout_frame, _) = fout_rest.split_at_mut(n);
+            fft_f32_with_scratch(
+                fin_frame, fout_frame, 1, perm, stage_p, stage_m, stage_fstride, stage_tw_off,
+                stage_tw_re, stage_tw_im, base_tw_re, base_tw_im, re, im, n, inverse,
+            );
+        }
+        f += 1;
+    }
+}
+
+pub fn opt_fftr_forward(
+    timedata: &[f32],
+    freqdata: &mut [[f32; 2]],
+    perm: &[usize],
+    stage_p: &[usize],
+    stage_m: &[usize],
+    stage_fstride: &[usize],
+    stage_tw_off: &[usize],
+    stage_tw_re: &[f32],
+    stage_tw_im: &[f32],
+    base_tw_re: &[f32],
+    base_tw_im: &[f32],
+    super_tw_re: &[f32],
+    super_tw_im: &[f32],
+)
+    ensures size { length freqdata.new ≡ length freqdata.old }
+{
+    let n_real = timedata.len();
+    if n_real < 2 || (n_real & 1) != 0 {
+        return;
+    }
+    let ncfft = n_real / 2;
+    let half = ncfft / 2;
+    if ncfft > MAX_STACK_N || freqdata.len() == 0 || freqdata.len() - 1 != ncfft {
+        return;
+    }
+    if perm.len() < ncfft || base_tw_re.len() < ncfft || base_tw_im.len() < ncfft
+        || super_tw_re.len() < half || super_tw_im.len() < half
+    {
+        return;
+    }
+    let mut re_buf = [0.0f32; MAX_STACK_N];
+    let mut im_buf = [0.0f32; MAX_STACK_N];
+    let (re, _) = re_buf.as_mut_slice().split_at_mut(ncfft);
+    let (im, _) = im_buf.as_mut_slice().split_at_mut(ncfft);
+
+    // Fused permute + deinterleave from real timedata
+    let mut i: usize = 0;
+    while i < ncfft {
+        let p = perm[i];
+        if p < ncfft {
+            re[i] = timedata[2 * p];
+            im[i] = timedata[2 * p + 1];
+        }
+        i += 1;
+    }
+
+    run_stages_f32(
+        re, im, stage_p, stage_m, stage_fstride, stage_tw_off,
+        stage_tw_re, stage_tw_im, base_tw_re, base_tw_im, ncfft, false,
+    );
+
+    // DC & Nyquist
+    freqdata[0] = [add32(re[0], im[0]), 0.0];
+    freqdata[ncfft] = [sub32(re[0], im[0]), 0.0];
+
+    // Vectorized Hermitian unpack for strictly disjoint pairs k..k+8 and (ncfft-k-7)..(ncfft-k+1)
+    let vhalf = f32x8::splat(0.5);
+    let mut k: usize = 1;
+    while k + 8 <= half {
+        let rev_base = ncfft - k - 7;
+        let fpkr = unsafe { f32x8::from_slice_unchecked(re.split_at(k).1) };
+        let fpki = unsafe { f32x8::from_slice_unchecked(im.split_at(k).1) };
+        let fpnkr = unsafe { f32x8::from_slice_unchecked(re.split_at(rev_base).1) }.reverse();
+        let fpnki = unsafe { f32x8::from_slice_unchecked(im.split_at(rev_base).1) }.reverse();
+        let twr = unsafe { f32x8::from_slice_unchecked(super_tw_re.split_at(k - 1).1) };
+        let twi = unsafe { f32x8::from_slice_unchecked(super_tw_im.split_at(k - 1).1) };
+        let (o1r, o1i, o2r, o2i) = fftr_step_f32x8(fpkr, fpki, fpnkr, fpnki, twr, twi, vhalf);
+        let a1r = o1r.to_array();
+        let a1i = o1i.to_array();
+        let a2r = o2r.to_array();
+        let a2i = o2i.to_array();
+        let mut lane: usize = 0;
+        while lane < 8 {
+            freqdata[k + lane] = [a1r[lane], a1i[lane]];
+            freqdata[ncfft - (k + lane)] = [a2r[lane], a2i[lane]];
+            lane += 1;
+        }
+        k += 8;
+    }
+    while k <= half {
+        let (o1r, o1i, o2r, o2i) = fftr_step_scalar(
+            re[k], im[k], re[ncfft - k], im[ncfft - k],
+            super_tw_re[k - 1], super_tw_im[k - 1], 0.5,
+        );
+        freqdata[k] = [o1r, o1i];
+        freqdata[ncfft - k] = [o2r, o2i];
+        k += 1;
+    }
+}
+
+pub fn opt_fftr_inverse(
+    freqdata: &[[f32; 2]],
+    timedata: &mut [f32],
+    perm: &[usize],
+    stage_p: &[usize],
+    stage_m: &[usize],
+    stage_fstride: &[usize],
+    stage_tw_off: &[usize],
+    stage_tw_re: &[f32],
+    stage_tw_im: &[f32],
+    base_tw_re: &[f32],
+    base_tw_im: &[f32],
+    super_tw_re: &[f32],
+    super_tw_im: &[f32],
+)
+    ensures size { length timedata.new ≡ length timedata.old }
+{
+    let n_real = timedata.len();
+    if n_real < 2 || (n_real & 1) != 0 {
+        return;
+    }
+    let ncfft = n_real / 2;
+    let half = ncfft / 2;
+    if ncfft > MAX_STACK_N || freqdata.len() == 0 || freqdata.len() - 1 != ncfft {
+        return;
+    }
+    if perm.len() < ncfft || base_tw_re.len() < ncfft || base_tw_im.len() < ncfft
+        || super_tw_re.len() < half || super_tw_im.len() < half
+    {
+        return;
+    }
+    let mut tmp_re_buf = [0.0f32; MAX_STACK_N];
+    let mut tmp_im_buf = [0.0f32; MAX_STACK_N];
+    let mut re_buf = [0.0f32; MAX_STACK_N];
+    let mut im_buf = [0.0f32; MAX_STACK_N];
+    let (tmp_re, _) = tmp_re_buf.as_mut_slice().split_at_mut(ncfft);
+    let (tmp_im, _) = tmp_im_buf.as_mut_slice().split_at_mut(ncfft);
+    let (re, _) = re_buf.as_mut_slice().split_at_mut(ncfft);
+    let (im, _) = im_buf.as_mut_slice().split_at_mut(ncfft);
+
+    let dcr = freqdata[0][0];
+    let nyqr = freqdata[ncfft][0];
+    tmp_re[0] = add32(dcr, nyqr);
+    tmp_im[0] = sub32(dcr, nyqr);
+
+    let vneg1 = f32x8::splat(-1.0);
+    let mut k: usize = 1;
+    while k + 8 <= half {
+        let mut fkr_a = [0.0f32; 8];
+        let mut fki_a = [0.0f32; 8];
+        let mut fnr_a = [0.0f32; 8];
+        let mut fni_a = [0.0f32; 8];
+        let mut lane: usize = 0;
+        while lane < 8 {
+            let [a, b] = freqdata[k + lane];
+            let [c, d] = freqdata[ncfft - (k + lane)];
+            fkr_a[lane] = a;
+            fki_a[lane] = b;
+            fnr_a[lane] = c;
+            fni_a[lane] = d;
+            lane += 1;
+        }
+        let twr = unsafe { f32x8::from_slice_unchecked(super_tw_re.split_at(k - 1).1) };
+        let twi = unsafe { f32x8::from_slice_unchecked(super_tw_im.split_at(k - 1).1) };
+        let (o1r, o1i, o2r, o2i) = fftri_step_f32x8(
+            f32x8::from_array(fkr_a),
+            f32x8::from_array(fki_a),
+            f32x8::from_array(fnr_a),
+            f32x8::from_array(fni_a),
+            twr,
+            twi,
+            vneg1,
+        );
+        let rev_base = ncfft - k - 7;
+        unsafe { o1r.copy_to_slice_unchecked(tmp_re.split_at_mut(k).1) };
+        unsafe { o1i.copy_to_slice_unchecked(tmp_im.split_at_mut(k).1) };
+        unsafe { o2r.reverse().copy_to_slice_unchecked(tmp_re.split_at_mut(rev_base).1) };
+        unsafe { o2i.reverse().copy_to_slice_unchecked(tmp_im.split_at_mut(rev_base).1) };
+        k += 8;
+    }
+    while k <= half {
+        let [fkr, fki] = freqdata[k];
+        let [fnkcr, fnkci] = freqdata[ncfft - k];
+        let (o1r, o1i, o2r, o2i) = fftri_step_scalar(
+            fkr, fki, fnkcr, fnkci, super_tw_re[k - 1], super_tw_im[k - 1], -1.0,
+        );
+        tmp_re[k] = o1r;
+        tmp_im[k] = o1i;
+        tmp_re[ncfft - k] = o2r;
+        tmp_im[ncfft - k] = o2i;
+        k += 1;
+    }
+
+    let mut i: usize = 0;
+    while i < ncfft {
+        let p = perm[i];
+        if p < ncfft {
+            re[i] = tmp_re[p];
+            im[i] = tmp_im[p];
+        }
+        i += 1;
+    }
+
+    run_stages_f32(
+        re, im, stage_p, stage_m, stage_fstride, stage_tw_off,
+        stage_tw_re, stage_tw_im, base_tw_re, base_tw_im, ncfft, true,
+    );
+
+    let mut j: usize = 0;
+    while j < ncfft {
+        timedata[2 * j] = re[j];
+        timedata[2 * j + 1] = im[j];
+        j += 1;
+    }
+}
+
+pub fn opt_fft_2d_f32(
+    fin: &[[f32; 2]],
+    fout: &mut [[f32; 2]],
+    d0: usize,
+    d1: usize,
+    perm0: &[usize],
+    stage_p0: &[usize],
+    stage_m0: &[usize],
+    stage_fstride0: &[usize],
+    stage_tw_off0: &[usize],
+    stage_tw_re0: &[f32],
+    stage_tw_im0: &[f32],
+    base_tw_re0: &[f32],
+    base_tw_im0: &[f32],
+    perm1: &[usize],
+    stage_p1: &[usize],
+    stage_m1: &[usize],
+    stage_fstride1: &[usize],
+    stage_tw_off1: &[usize],
+    stage_tw_re1: &[f32],
+    stage_tw_im1: &[f32],
+    base_tw_re1: &[f32],
+    base_tw_im1: &[f32],
+    inverse: bool,
+)
+    ensures size { length fout.new ≡ length fout.old }
+{
+    if d0 == 0 || d1 == 0 || d0 > MAX_STACK_N || d1 > MAX_STACK_N {
+        return;
+    }
+    let dimprod = d0.saturating_mul(d1);
+    if dimprod == 0 || dimprod > MAX_STACK_N || fin.len() != dimprod || fout.len() != dimprod {
+        return;
+    }
+    if perm0.len() < d0 || base_tw_re0.len() < d0 || base_tw_im0.len() < d0
+        || perm1.len() < d1 || base_tw_re1.len() < d1 || base_tw_im1.len() < d1
+    {
+        return;
+    }
+    let mut tmp_buf = [[0.0f32; 2]; MAX_STACK_N];
+    let mut re_buf = [0.0f32; MAX_STACK_N];
+    let mut im_buf = [0.0f32; MAX_STACK_N];
+    let (tmp, _) = tmp_buf.as_mut_slice().split_at_mut(dimprod);
+
+    // Dimension 0: d1 columns of length d0 with stride d1 -> tmp[i*d0..(i+1)*d0]
+    let (re0, _) = re_buf.as_mut_slice().split_at_mut(d0);
+    let (im0, _) = im_buf.as_mut_slice().split_at_mut(d0);
+    let mut i: usize = 0;
+    while i < d1 {
+        let fin_sub = fin.split_at(i).1;
+        let off = i.saturating_mul(d0);
+        if off <= dimprod - d0 {
+            let (_, t_rest) = tmp.split_at_mut(off);
+            let (t_out, _) = t_rest.split_at_mut(d0);
+            fft_f32_with_scratch(
+                fin_sub, t_out, d1, perm0, stage_p0, stage_m0, stage_fstride0, stage_tw_off0,
+                stage_tw_re0, stage_tw_im0, base_tw_re0, base_tw_im0, re0, im0, d0, inverse,
+            );
+        }
+        i += 1;
+    }
+
+    // Dimension 1: d0 rows of length d1 with stride d0 -> fout[j*d1..(j+1)*d1]
+    let (re1, _) = re_buf.as_mut_slice().split_at_mut(d1);
+    let (im1, _) = im_buf.as_mut_slice().split_at_mut(d1);
+    let mut j: usize = 0;
+    while j < d0 {
+        let tmp_sub = tmp.split_at(j).1;
+        let off = j.saturating_mul(d1);
+        if off <= dimprod - d1 {
+            let (_, f_rest) = fout.split_at_mut(off);
+            let (f_out, _) = f_rest.split_at_mut(d1);
+            fft_f32_with_scratch(
+                tmp_sub, f_out, d0, perm1, stage_p1, stage_m1, stage_fstride1, stage_tw_off1,
+                stage_tw_re1, stage_tw_im1, base_tw_re1, base_tw_im1, re1, im1, d1, inverse,
+            );
+        }
+        j += 1;
+    }
+}
+
+// ============================================================================
+// Proved Q15 (`i16x8` / `i32x8`) AVX2 SIMD & iterative Whole-FFT (Regime A)
+// ============================================================================
+
+#[inline(always)]
+fn sround_q15_scalar(x: i32) -> i16 {
+    let rounded = x.wrapping_add(16384i32);
+    let shifted = rounded >> 15u64;
+    let low = (shifted.cast_unsigned() & 0xFFFFu32) as u16;
+    low.cast_signed()
+}
+
+#[inline(always)]
+fn smul_q15_scalar(a: i16, b: i16) -> i16 {
+    sround_q15_scalar((a as i32).wrapping_mul(b as i32))
+}
+
+#[inline(always)]
+fn cmul_q15_scalar(ar: i16, ai: i16, br: i16, bi: i16) -> (i16, i16) {
+    let rr = (ar as i32).wrapping_mul(br as i32);
+    let ii = (ai as i32).wrapping_mul(bi as i32);
+    let ri = (ar as i32).wrapping_mul(bi as i32);
+    let ir = (ai as i32).wrapping_mul(br as i32);
+    (sround_q15_scalar(rr.wrapping_sub(ii)), sround_q15_scalar(ri.wrapping_add(ir)))
+}
+
+#[inline(always)]
+pub fn sround_i32x8(x: i32x8) -> i16x8
+    ensures {
+        (l : ℕ) → l < 8 → specs.lane_z result l ≡ specs.sround_q15_z (specs.lane_z x l)
+    }
+{
+    let rounded = x + i32x8::splat(16384i32);
+    let shifted = rounded >> i32x8::splat(15i32);
+    shifted.cast::<i16>()
+}
+
+#[inline(always)]
+pub fn smul_i16x8(a: i16x8, b: i16x8) -> i16x8
+    ensures {
+        (l : ℕ) → l < 8 → specs.lane_z result l ≡ specs.smul_q15_z (specs.lane_z a l) (specs.lane_z b l)
+    }
+{
+    sround_i32x8(a.cast::<i32>() * b.cast::<i32>())
+}
+
+#[inline(always)]
+pub fn cmul_i16x8(ar: i16x8, ai: i16x8, br: i16x8, bi: i16x8) -> (i16x8, i16x8)
+    ensures {
+        (l : ℕ) → l < 8 →
+            (specs.lane_z result.0 l, specs.lane_z result.1 l)
+            ≡ specs.cmul_q15_z
+                (specs.lane_z ar l) (specs.lane_z ai l)
+                (specs.lane_z br l) (specs.lane_z bi l)
+    }
+{
+    let a32r = ar.cast::<i32>();
+    let a32i = ai.cast::<i32>();
+    let b32r = br.cast::<i32>();
+    let b32i = bi.cast::<i32>();
+    (
+        sround_i32x8(a32r * b32r - a32i * b32i),
+        sround_i32x8(a32r * b32i + a32i * b32r),
+    )
+}
+
+#[inline(always)]
+pub fn bfly2_q15_i16x8(
+    f0r: i16x8, f0i: i16x8, f1r: i16x8, f1i: i16x8, twr: i16x8, twi: i16x8,
+) -> (i16x8, i16x8, i16x8, i16x8)
+    ensures {
+        (l : ℕ) → l < 8 →
+            (specs.lane_z result.0 l, specs.lane_z result.1 l,
+             specs.lane_z result.2 l, specs.lane_z result.3 l)
+            ≡ specs.bfly2_q15_z
+                (specs.lane_z f0r l) (specs.lane_z f0i l)
+                (specs.lane_z f1r l) (specs.lane_z f1i l)
+                (specs.lane_z twr l) (specs.lane_z twi l)
+    }
+{
+    let half = i16x8::splat(16383i16);
+    let s0r = smul_i16x8(f0r, half);
+    let s0i = smul_i16x8(f0i, half);
+    let s1r = smul_i16x8(f1r, half);
+    let s1i = smul_i16x8(f1i, half);
+    let (tr, ti) = cmul_i16x8(s1r, s1i, twr, twi);
+    (s0r + tr, s0i + ti, s0r - tr, s0i - ti)
+}
+
+#[inline(always)]
+pub fn bfly4_q15_i16x8(
+    f0r: i16x8, f0i: i16x8, f1r: i16x8, f1i: i16x8, f2r: i16x8, f2i: i16x8, f3r: i16x8, f3i: i16x8,
+    tw1r: i16x8, tw1i: i16x8, tw2r: i16x8, tw2i: i16x8, tw3r: i16x8, tw3i: i16x8, inverse: bool,
+) -> (i16x8, i16x8, i16x8, i16x8, i16x8, i16x8, i16x8, i16x8)
+    ensures {
+        (l : ℕ) → l < 8 →
+            (specs.lane_z result.0 l, specs.lane_z result.1 l,
+             specs.lane_z result.2 l, specs.lane_z result.3 l,
+             specs.lane_z result.4 l, specs.lane_z result.5 l,
+             specs.lane_z result.6 l, specs.lane_z result.7 l)
+            ≡ specs.bfly4_q15_z
+                (specs.lane_z f0r l) (specs.lane_z f0i l)
+                (specs.lane_z f1r l) (specs.lane_z f1i l)
+                (specs.lane_z f2r l) (specs.lane_z f2i l)
+                (specs.lane_z f3r l) (specs.lane_z f3i l)
+                (specs.lane_z tw1r l) (specs.lane_z tw1i l)
+                (specs.lane_z tw2r l) (specs.lane_z tw2i l)
+                (specs.lane_z tw3r l) (specs.lane_z tw3i l)
+                inverse
+    }
+{
+    let q = i16x8::splat(8191i16);
+    let d0r = smul_i16x8(f0r, q);
+    let d0i = smul_i16x8(f0i, q);
+    let d1r = smul_i16x8(f1r, q);
+    let d1i = smul_i16x8(f1i, q);
+    let d2r = smul_i16x8(f2r, q);
+    let d2i = smul_i16x8(f2i, q);
+    let d3r = smul_i16x8(f3r, q);
+    let d3i = smul_i16x8(f3i, q);
+    let (s0r, s0i) = cmul_i16x8(d1r, d1i, tw1r, tw1i);
+    let (s1r, s1i) = cmul_i16x8(d2r, d2i, tw2r, tw2i);
+    let (s2r, s2i) = cmul_i16x8(d3r, d3i, tw3r, tw3i);
+    let s5r = d0r - s1r;
+    let s5i = d0i - s1i;
+    let fpr = d0r + s1r;
+    let fpi = d0i + s1i;
+    let s3r = s0r + s2r;
+    let s3i = s0i + s2i;
+    let s4r = s0r - s2r;
+    let s4i = s0i - s2i;
+    let out0r = fpr + s3r;
+    let out0i = fpi + s3i;
+    let out2r = fpr - s3r;
+    let out2i = fpi - s3i;
+    if inverse {
+        (out0r, out0i, s5r - s4i, s5i + s4r, out2r, out2i, s5r + s4i, s5i - s4r)
+    } else {
+        (out0r, out0i, s5r + s4i, s5i - s4r, out2r, out2i, s5r - s4i, s5i + s4r)
+    }
+}
+
+#[inline(always)]
+fn stage_bfly2_q15_split(
+    re: &mut [i16], im: &mut [i16], tw_r: &[i16], tw_i: &[i16], n: usize, m: usize,
+)
+    requires {
+        (1 ≤ m) × (2 * m ≤ n)
+        × (length re.old ≡ n) × (length im.old ≡ n)
+        × (m ≤ length tw_r.now) × (m ≤ length tw_i.now)
+    }
+    ensures { (length re.new ≡ n) × (length im.new ≡ n) }
+{
+    let step = 2 * m;
+    let mut base: usize = 0;
+    while base <= n - step {
+        let (_, rf) = re.split_at_mut(base);
+        let (r0, rr1) = rf.split_at_mut(m);
+        let (r1, _) = rr1.split_at_mut(m);
+        let (_, imf) = im.split_at_mut(base);
+        let (i0, ir1) = imf.split_at_mut(m);
+        let (i1, _) = ir1.split_at_mut(m);
+        let mut k: usize = 0;
+        while k + 8 <= m {
+            let f0r = unsafe { i16x8::from_slice_unchecked(r0.split_at(k).1) };
+            let f0i = unsafe { i16x8::from_slice_unchecked(i0.split_at(k).1) };
+            let f1r = unsafe { i16x8::from_slice_unchecked(r1.split_at(k).1) };
+            let f1i = unsafe { i16x8::from_slice_unchecked(i1.split_at(k).1) };
+            let wr = unsafe { i16x8::from_slice_unchecked(tw_r.split_at(k).1) };
+            let wi = unsafe { i16x8::from_slice_unchecked(tw_i.split_at(k).1) };
+            let (o0r, o0i, o1r, o1i) = bfly2_q15_i16x8(f0r, f0i, f1r, f1i, wr, wi);
+            unsafe { o0r.copy_to_slice_unchecked(r0.split_at_mut(k).1) };
+            unsafe { o0i.copy_to_slice_unchecked(i0.split_at_mut(k).1) };
+            unsafe { o1r.copy_to_slice_unchecked(r1.split_at_mut(k).1) };
+            unsafe { o1i.copy_to_slice_unchecked(i1.split_at_mut(k).1) };
+            k += 8;
+        }
+        while k < m {
+            let s0r = smul_q15_scalar(r0[k], 16383i16);
+            let s0i = smul_q15_scalar(i0[k], 16383i16);
+            let s1r = smul_q15_scalar(r1[k], 16383i16);
+            let s1i = smul_q15_scalar(i1[k], 16383i16);
+            let (tr, ti) = cmul_q15_scalar(s1r, s1i, tw_r[k], tw_i[k]);
+            r0[k] = s0r.wrapping_add(tr);
+            i0[k] = s0i.wrapping_add(ti);
+            r1[k] = s0r.wrapping_sub(tr);
+            i1[k] = s0i.wrapping_sub(ti);
+            k += 1;
+        }
+        base += step;
+    }
+}
+
+#[inline(always)]
+fn stage_bfly3_q15_split(
+    re: &mut [i16], im: &mut [i16],
+    tw1_r: &[i16], tw1_i: &[i16], tw2_r: &[i16], tw2_i: &[i16],
+    epi3i: i16, n: usize, m: usize,
+)
+    requires {
+        (1 ≤ m) × (3 * m ≤ n)
+        × (length re.old ≡ n) × (length im.old ≡ n)
+        × (m ≤ length tw1_r.now) × (m ≤ length tw1_i.now)
+        × (m ≤ length tw2_r.now) × (m ≤ length tw2_i.now)
+    }
+    ensures { (length re.new ≡ n) × (length im.new ≡ n) }
+{
+    let step = 3 * m;
+    let third = i16x8::splat(10922i16);
+    let vepi = i16x8::splat(epi3i);
+    let sh1 = i16x8::splat(1i16);
+    let mut base: usize = 0;
+    while base <= n - step {
+        let (_, rf) = re.split_at_mut(base);
+        let (r0, rr1) = rf.split_at_mut(m);
+        let (r1, rr2) = rr1.split_at_mut(m);
+        let (r2, _) = rr2.split_at_mut(m);
+        let (_, imf) = im.split_at_mut(base);
+        let (i0, ir1) = imf.split_at_mut(m);
+        let (i1, ir2) = ir1.split_at_mut(m);
+        let (i2, _) = ir2.split_at_mut(m);
+        let mut k: usize = 0;
+        while k + 8 <= m {
+            let d0r = smul_i16x8(unsafe { i16x8::from_slice_unchecked(r0.split_at(k).1) }, third);
+            let d0i = smul_i16x8(unsafe { i16x8::from_slice_unchecked(i0.split_at(k).1) }, third);
+            let d1r = smul_i16x8(unsafe { i16x8::from_slice_unchecked(r1.split_at(k).1) }, third);
+            let d1i = smul_i16x8(unsafe { i16x8::from_slice_unchecked(i1.split_at(k).1) }, third);
+            let d2r = smul_i16x8(unsafe { i16x8::from_slice_unchecked(r2.split_at(k).1) }, third);
+            let d2i = smul_i16x8(unsafe { i16x8::from_slice_unchecked(i2.split_at(k).1) }, third);
+            let w1r = unsafe { i16x8::from_slice_unchecked(tw1_r.split_at(k).1) };
+            let w1i = unsafe { i16x8::from_slice_unchecked(tw1_i.split_at(k).1) };
+            let w2r = unsafe { i16x8::from_slice_unchecked(tw2_r.split_at(k).1) };
+            let w2i = unsafe { i16x8::from_slice_unchecked(tw2_i.split_at(k).1) };
+            let (s1r, s1i) = cmul_i16x8(d1r, d1i, w1r, w1i);
+            let (s2r, s2i) = cmul_i16x8(d2r, d2i, w2r, w2i);
+            let s3r = s1r + s2r;
+            let s3i = s1i + s2i;
+            let s0r = smul_i16x8(s1r - s2r, vepi);
+            let s0i = smul_i16x8(s1i - s2i, vepi);
+            let fmr = d0r - (s3r >> sh1);
+            let fmi = d0i - (s3i >> sh1);
+            unsafe { (d0r + s3r).copy_to_slice_unchecked(r0.split_at_mut(k).1) };
+            unsafe { (d0i + s3i).copy_to_slice_unchecked(i0.split_at_mut(k).1) };
+            unsafe { (fmr - s0i).copy_to_slice_unchecked(r1.split_at_mut(k).1) };
+            unsafe { (fmi + s0r).copy_to_slice_unchecked(i1.split_at_mut(k).1) };
+            unsafe { (fmr + s0i).copy_to_slice_unchecked(r2.split_at_mut(k).1) };
+            unsafe { (fmi - s0r).copy_to_slice_unchecked(i2.split_at_mut(k).1) };
+            k += 8;
+        }
+        while k < m {
+            let d0r = smul_q15_scalar(r0[k], 10922i16);
+            let d0i = smul_q15_scalar(i0[k], 10922i16);
+            let d1r = smul_q15_scalar(r1[k], 10922i16);
+            let d1i = smul_q15_scalar(i1[k], 10922i16);
+            let d2r = smul_q15_scalar(r2[k], 10922i16);
+            let d2i = smul_q15_scalar(i2[k], 10922i16);
+            let (s1r, s1i) = cmul_q15_scalar(d1r, d1i, tw1_r[k], tw1_i[k]);
+            let (s2r, s2i) = cmul_q15_scalar(d2r, d2i, tw2_r[k], tw2_i[k]);
+            let s3r = s1r.wrapping_add(s2r);
+            let s3i = s1i.wrapping_add(s2i);
+            let s0r = smul_q15_scalar(s1r.wrapping_sub(s2r), epi3i);
+            let s0i = smul_q15_scalar(s1i.wrapping_sub(s2i), epi3i);
+            let fmr = d0r.wrapping_sub(s3r >> 1u64);
+            let fmi = d0i.wrapping_sub(s3i >> 1u64);
+            r0[k] = d0r.wrapping_add(s3r);
+            i0[k] = d0i.wrapping_add(s3i);
+            r1[k] = fmr.wrapping_sub(s0i);
+            i1[k] = fmi.wrapping_add(s0r);
+            r2[k] = fmr.wrapping_add(s0i);
+            i2[k] = fmi.wrapping_sub(s0r);
+            k += 1;
+        }
+        base += step;
+    }
+}
+
+#[inline(always)]
+fn stage_bfly4_q15_split(
+    re: &mut [i16], im: &mut [i16],
+    tw_r: &[i16], tw_i: &[i16],
+    n: usize, m: usize, inverse: bool,
+)
+    requires {
+        (1 ≤ m) × (4 * m ≤ n)
+        × (length re.old ≡ n) × (length im.old ≡ n)
+        × (3 * m ≤ length tw_r.now) × (3 * m ≤ length tw_i.now)
+    }
+    ensures { (length re.new ≡ n) × (length im.new ≡ n) }
+{
+    if m == 1 && n >= 32 {
+        let v1r = i16x8::splat(tw_r[0]);
+        let v1i = i16x8::splat(tw_i[0]);
+        let v2r = i16x8::splat(tw_r[1]);
+        let v2i = i16x8::splat(tw_i[1]);
+        let v3r = i16x8::splat(tw_r[2]);
+        let v3i = i16x8::splat(tw_i[2]);
+        let mut base: usize = 0;
+        while base + 32 <= n {
+            let vr0 = unsafe { i16x8::from_slice_unchecked(re.split_at(base).1) };
+            let vr1 = unsafe { i16x8::from_slice_unchecked(re.split_at(base + 8).1) };
+            let vr2 = unsafe { i16x8::from_slice_unchecked(re.split_at(base + 16).1) };
+            let vr3 = unsafe { i16x8::from_slice_unchecked(re.split_at(base + 24).1) };
+            let vi0 = unsafe { i16x8::from_slice_unchecked(im.split_at(base).1) };
+            let vi1 = unsafe { i16x8::from_slice_unchecked(im.split_at(base + 8).1) };
+            let vi2 = unsafe { i16x8::from_slice_unchecked(im.split_at(base + 16).1) };
+            let vi3 = unsafe { i16x8::from_slice_unchecked(im.split_at(base + 24).1) };
+            let (er01, or01) = vr0.deinterleave(vr1);
+            let (er23, or23) = vr2.deinterleave(vr3);
+            let (f0r, f2r) = er01.deinterleave(er23);
+            let (f1r, f3r) = or01.deinterleave(or23);
+            let (ei01, oi01) = vi0.deinterleave(vi1);
+            let (ei23, oi23) = vi2.deinterleave(vi3);
+            let (f0i, f2i) = ei01.deinterleave(ei23);
+            let (f1i, f3i) = oi01.deinterleave(oi23);
+            let (o0r, o0i, o1r, o1i, o2r, o2i, o3r, o3i) =
+                bfly4_q15_i16x8(f0r, f0i, f1r, f1i, f2r, f2i, f3r, f3i, v1r, v1i, v2r, v2i, v3r, v3i, inverse);
+            let (aer01, aer23) = o0r.interleave(o2r);
+            let (aor01, aor23) = o1r.interleave(o3r);
+            let (ovr0, ovr1) = aer01.interleave(aor01);
+            let (ovr2, ovr3) = aer23.interleave(aor23);
+            let (aei01, aei23) = o0i.interleave(o2i);
+            let (aoi01, aoi23) = o1i.interleave(o3i);
+            let (ovi0, ovi1) = aei01.interleave(aoi01);
+            let (ovi2, ovi3) = aei23.interleave(aoi23);
+            unsafe { ovr0.copy_to_slice_unchecked(re.split_at_mut(base).1) };
+            unsafe { ovr1.copy_to_slice_unchecked(re.split_at_mut(base + 8).1) };
+            unsafe { ovr2.copy_to_slice_unchecked(re.split_at_mut(base + 16).1) };
+            unsafe { ovr3.copy_to_slice_unchecked(re.split_at_mut(base + 24).1) };
+            unsafe { ovi0.copy_to_slice_unchecked(im.split_at_mut(base).1) };
+            unsafe { ovi1.copy_to_slice_unchecked(im.split_at_mut(base + 8).1) };
+            unsafe { ovi2.copy_to_slice_unchecked(im.split_at_mut(base + 16).1) };
+            unsafe { ovi3.copy_to_slice_unchecked(im.split_at_mut(base + 24).1) };
+            base += 32;
+        }
+        while base + 4 <= n {
+            let d0r = smul_q15_scalar(re[base], 8191i16);
+            let d0i = smul_q15_scalar(im[base], 8191i16);
+            let d1r = smul_q15_scalar(re[base + 1], 8191i16);
+            let d1i = smul_q15_scalar(im[base + 1], 8191i16);
+            let d2r = smul_q15_scalar(re[base + 2], 8191i16);
+            let d2i = smul_q15_scalar(im[base + 2], 8191i16);
+            let d3r = smul_q15_scalar(re[base + 3], 8191i16);
+            let d3i = smul_q15_scalar(im[base + 3], 8191i16);
+            let (s0r, s0i) = cmul_q15_scalar(d1r, d1i, tw_r[0], tw_i[0]);
+            let (s1r, s1i) = cmul_q15_scalar(d2r, d2i, tw_r[1], tw_i[1]);
+            let (s2r, s2i) = cmul_q15_scalar(d3r, d3i, tw_r[2], tw_i[2]);
+            let s5r = d0r.wrapping_sub(s1r);
+            let s5i = d0i.wrapping_sub(s1i);
+            let fpr = d0r.wrapping_add(s1r);
+            let fpi = d0i.wrapping_add(s1i);
+            let s3r = s0r.wrapping_add(s2r);
+            let s3i = s0i.wrapping_add(s2i);
+            let s4r = s0r.wrapping_sub(s2r);
+            let s4i = s0i.wrapping_sub(s2i);
+            re[base] = fpr.wrapping_add(s3r);
+            im[base] = fpi.wrapping_add(s3i);
+            re[base + 2] = fpr.wrapping_sub(s3r);
+            im[base + 2] = fpi.wrapping_sub(s3i);
+            if inverse {
+                re[base + 1] = s5r.wrapping_sub(s4i);
+                im[base + 1] = s5i.wrapping_add(s4r);
+                re[base + 3] = s5r.wrapping_add(s4i);
+                im[base + 3] = s5i.wrapping_sub(s4r);
+            } else {
+                re[base + 1] = s5r.wrapping_add(s4i);
+                im[base + 1] = s5i.wrapping_sub(s4r);
+                re[base + 3] = s5r.wrapping_sub(s4i);
+                im[base + 3] = s5i.wrapping_add(s4r);
+            }
+            base += 4;
+        }
+        return;
+    }
+    if m == 4 && n >= 32 {
+        let w1r = i16x8::from_array([tw_r[0], tw_r[1], tw_r[2], tw_r[3], tw_r[0], tw_r[1], tw_r[2], tw_r[3]]);
+        let w1i = i16x8::from_array([tw_i[0], tw_i[1], tw_i[2], tw_i[3], tw_i[0], tw_i[1], tw_i[2], tw_i[3]]);
+        let w2r = i16x8::from_array([tw_r[4], tw_r[5], tw_r[6], tw_r[7], tw_r[4], tw_r[5], tw_r[6], tw_r[7]]);
+        let w2i = i16x8::from_array([tw_i[4], tw_i[5], tw_i[6], tw_i[7], tw_i[4], tw_i[5], tw_i[6], tw_i[7]]);
+        let w3r = i16x8::from_array([tw_r[8], tw_r[9], tw_r[10], tw_r[11], tw_r[8], tw_r[9], tw_r[10], tw_r[11]]);
+        let w3i = i16x8::from_array([tw_i[8], tw_i[9], tw_i[10], tw_i[11], tw_i[8], tw_i[9], tw_i[10], tw_i[11]]);
+        let mut base: usize = 0;
+        while base + 32 <= n {
+            let vr0 = unsafe { i16x8::from_slice_unchecked(re.split_at(base).1) };
+            let vr1 = unsafe { i16x8::from_slice_unchecked(re.split_at(base + 8).1) };
+            let vr2 = unsafe { i16x8::from_slice_unchecked(re.split_at(base + 16).1) };
+            let vr3 = unsafe { i16x8::from_slice_unchecked(re.split_at(base + 24).1) };
+            let vi0 = unsafe { i16x8::from_slice_unchecked(im.split_at(base).1) };
+            let vi1 = unsafe { i16x8::from_slice_unchecked(im.split_at(base + 8).1) };
+            let vi2 = unsafe { i16x8::from_slice_unchecked(im.split_at(base + 16).1) };
+            let vi3 = unsafe { i16x8::from_slice_unchecked(im.split_at(base + 24).1) };
+            let f0r = vr0.shuffle(vr2, [0, 1, 2, 3, 8, 9, 10, 11]);
+            let f1r = vr0.shuffle(vr2, [4, 5, 6, 7, 12, 13, 14, 15]);
+            let f2r = vr1.shuffle(vr3, [0, 1, 2, 3, 8, 9, 10, 11]);
+            let f3r = vr1.shuffle(vr3, [4, 5, 6, 7, 12, 13, 14, 15]);
+            let f0i = vi0.shuffle(vi2, [0, 1, 2, 3, 8, 9, 10, 11]);
+            let f1i = vi0.shuffle(vi2, [4, 5, 6, 7, 12, 13, 14, 15]);
+            let f2i = vi1.shuffle(vi3, [0, 1, 2, 3, 8, 9, 10, 11]);
+            let f3i = vi1.shuffle(vi3, [4, 5, 6, 7, 12, 13, 14, 15]);
+            let (o0r, o0i, o1r, o1i, o2r, o2i, o3r, o3i) =
+                bfly4_q15_i16x8(f0r, f0i, f1r, f1i, f2r, f2i, f3r, f3i, w1r, w1i, w2r, w2i, w3r, w3i, inverse);
+            let ovr0 = o0r.shuffle(o1r, [0, 1, 2, 3, 8, 9, 10, 11]);
+            let ovr1 = o2r.shuffle(o3r, [0, 1, 2, 3, 8, 9, 10, 11]);
+            let ovr2 = o0r.shuffle(o1r, [4, 5, 6, 7, 12, 13, 14, 15]);
+            let ovr3 = o2r.shuffle(o3r, [4, 5, 6, 7, 12, 13, 14, 15]);
+            let ovi0 = o0i.shuffle(o1i, [0, 1, 2, 3, 8, 9, 10, 11]);
+            let ovi1 = o2i.shuffle(o3i, [0, 1, 2, 3, 8, 9, 10, 11]);
+            let ovi2 = o0i.shuffle(o1i, [4, 5, 6, 7, 12, 13, 14, 15]);
+            let ovi3 = o2i.shuffle(o3i, [4, 5, 6, 7, 12, 13, 14, 15]);
+            unsafe { ovr0.copy_to_slice_unchecked(re.split_at_mut(base).1) };
+            unsafe { ovr1.copy_to_slice_unchecked(re.split_at_mut(base + 8).1) };
+            unsafe { ovr2.copy_to_slice_unchecked(re.split_at_mut(base + 16).1) };
+            unsafe { ovr3.copy_to_slice_unchecked(re.split_at_mut(base + 24).1) };
+            unsafe { ovi0.copy_to_slice_unchecked(im.split_at_mut(base).1) };
+            unsafe { ovi1.copy_to_slice_unchecked(im.split_at_mut(base + 8).1) };
+            unsafe { ovi2.copy_to_slice_unchecked(im.split_at_mut(base + 16).1) };
+            unsafe { ovi3.copy_to_slice_unchecked(im.split_at_mut(base + 24).1) };
+            base += 32;
+        }
+        return;
+    }
+    let m2 = 2 * m;
+    let m3 = 3 * m;
+    let step = 4 * m;
+    let mut base: usize = 0;
+    while base <= n - step {
+        let (_, rf) = re.split_at_mut(base);
+        let (rb, _) = rf.split_at_mut(step);
+        let (_, imf) = im.split_at_mut(base);
+        let (ib, _) = imf.split_at_mut(step);
+        let mut k: usize = 0;
+        while k + 8 <= m {
+            let f0r = unsafe { i16x8::from_slice_unchecked(rb.split_at(k).1) };
+            let f0i = unsafe { i16x8::from_slice_unchecked(ib.split_at(k).1) };
+            let f1r = unsafe { i16x8::from_slice_unchecked(rb.split_at(m + k).1) };
+            let f1i = unsafe { i16x8::from_slice_unchecked(ib.split_at(m + k).1) };
+            let f2r = unsafe { i16x8::from_slice_unchecked(rb.split_at(m2 + k).1) };
+            let f2i = unsafe { i16x8::from_slice_unchecked(ib.split_at(m2 + k).1) };
+            let f3r = unsafe { i16x8::from_slice_unchecked(rb.split_at(m3 + k).1) };
+            let f3i = unsafe { i16x8::from_slice_unchecked(ib.split_at(m3 + k).1) };
+            let w1r = unsafe { i16x8::from_slice_unchecked(tw_r.split_at(k).1) };
+            let w1i = unsafe { i16x8::from_slice_unchecked(tw_i.split_at(k).1) };
+            let w2r = unsafe { i16x8::from_slice_unchecked(tw_r.split_at(m + k).1) };
+            let w2i = unsafe { i16x8::from_slice_unchecked(tw_i.split_at(m + k).1) };
+            let w3r = unsafe { i16x8::from_slice_unchecked(tw_r.split_at(m2 + k).1) };
+            let w3i = unsafe { i16x8::from_slice_unchecked(tw_i.split_at(m2 + k).1) };
+            let (o0r, o0i, o1r, o1i, o2r, o2i, o3r, o3i) =
+                bfly4_q15_i16x8(f0r, f0i, f1r, f1i, f2r, f2i, f3r, f3i, w1r, w1i, w2r, w2i, w3r, w3i, inverse);
+            unsafe { o0r.copy_to_slice_unchecked(rb.split_at_mut(k).1) };
+            unsafe { o0i.copy_to_slice_unchecked(ib.split_at_mut(k).1) };
+            unsafe { o1r.copy_to_slice_unchecked(rb.split_at_mut(m + k).1) };
+            unsafe { o1i.copy_to_slice_unchecked(ib.split_at_mut(m + k).1) };
+            unsafe { o2r.copy_to_slice_unchecked(rb.split_at_mut(m2 + k).1) };
+            unsafe { o2i.copy_to_slice_unchecked(ib.split_at_mut(m2 + k).1) };
+            unsafe { o3r.copy_to_slice_unchecked(rb.split_at_mut(m3 + k).1) };
+            unsafe { o3i.copy_to_slice_unchecked(ib.split_at_mut(m3 + k).1) };
+            k += 8;
+        }
+        while k < m {
+            let d0r = smul_q15_scalar(rb[k], 8191i16);
+            let d0i = smul_q15_scalar(ib[k], 8191i16);
+            let d1r = smul_q15_scalar(rb[m + k], 8191i16);
+            let d1i = smul_q15_scalar(ib[m + k], 8191i16);
+            let d2r = smul_q15_scalar(rb[m2 + k], 8191i16);
+            let d2i = smul_q15_scalar(ib[m2 + k], 8191i16);
+            let d3r = smul_q15_scalar(rb[m3 + k], 8191i16);
+            let d3i = smul_q15_scalar(ib[m3 + k], 8191i16);
+            let (s0r, s0i) = cmul_q15_scalar(d1r, d1i, tw_r[k], tw_i[k]);
+            let (s1r, s1i) = cmul_q15_scalar(d2r, d2i, tw_r[m + k], tw_i[m + k]);
+            let (s2r, s2i) = cmul_q15_scalar(d3r, d3i, tw_r[m2 + k], tw_i[m2 + k]);
+            let s5r = d0r.wrapping_sub(s1r);
+            let s5i = d0i.wrapping_sub(s1i);
+            let fpr = d0r.wrapping_add(s1r);
+            let fpi = d0i.wrapping_add(s1i);
+            let s3r = s0r.wrapping_add(s2r);
+            let s3i = s0i.wrapping_add(s2i);
+            let s4r = s0r.wrapping_sub(s2r);
+            let s4i = s0i.wrapping_sub(s2i);
+            rb[k] = fpr.wrapping_add(s3r);
+            ib[k] = fpi.wrapping_add(s3i);
+            rb[m2 + k] = fpr.wrapping_sub(s3r);
+            ib[m2 + k] = fpi.wrapping_sub(s3i);
+            if inverse {
+                rb[m + k] = s5r.wrapping_sub(s4i);
+                ib[m + k] = s5i.wrapping_add(s4r);
+                rb[m3 + k] = s5r.wrapping_add(s4i);
+                ib[m3 + k] = s5i.wrapping_sub(s4r);
+            } else {
+                rb[m + k] = s5r.wrapping_add(s4i);
+                ib[m + k] = s5i.wrapping_sub(s4r);
+                rb[m3 + k] = s5r.wrapping_sub(s4i);
+                ib[m3 + k] = s5i.wrapping_add(s4r);
+            }
+            k += 1;
+        }
+        base += step;
+    }
+}
+
+#[inline(always)]
+fn stage_bfly5_q15_split(
+    re: &mut [i16], im: &mut [i16],
+    tw1_r: &[i16], tw1_i: &[i16],
+    tw2_r: &[i16], tw2_i: &[i16],
+    tw3_r: &[i16], tw3_i: &[i16],
+    tw4_r: &[i16], tw4_i: &[i16],
+    yar: i16, yai: i16, ybr: i16, ybi: i16,
+    n: usize, m: usize,
+)
+    requires {
+        (1 ≤ m) × (5 * m ≤ n)
+        × (length re.old ≡ n) × (length im.old ≡ n)
+        × (m ≤ length tw1_r.now) × (m ≤ length tw1_i.now)
+        × (m ≤ length tw2_r.now) × (m ≤ length tw2_i.now)
+        × (m ≤ length tw3_r.now) × (m ≤ length tw3_i.now)
+        × (m ≤ length tw4_r.now) × (m ≤ length tw4_i.now)
+    }
+    ensures { (length re.new ≡ n) × (length im.new ≡ n) }
+{
+    let step = 5 * m;
+    let mut base: usize = 0;
+    while base <= n - step {
+        let (_, rf) = re.split_at_mut(base);
+        let (r0, rr1) = rf.split_at_mut(m);
+        let (r1, rr2) = rr1.split_at_mut(m);
+        let (r2, rr3) = rr2.split_at_mut(m);
+        let (r3, rr4) = rr3.split_at_mut(m);
+        let (r4, _) = rr4.split_at_mut(m);
+        let (_, imf) = im.split_at_mut(base);
+        let (i0, ir1) = imf.split_at_mut(m);
+        let (i1, ir2) = ir1.split_at_mut(m);
+        let (i2, ir3) = ir2.split_at_mut(m);
+        let (i3, ir4) = ir3.split_at_mut(m);
+        let (i4, _) = ir4.split_at_mut(m);
+        let mut k: usize = 0;
+        while k < m {
+            let s0r = smul_q15_scalar(r0[k], 6553i16);
+            let s0i = smul_q15_scalar(i0[k], 6553i16);
+            let d1r = smul_q15_scalar(r1[k], 6553i16);
+            let d1i = smul_q15_scalar(i1[k], 6553i16);
+            let d2r = smul_q15_scalar(r2[k], 6553i16);
+            let d2i = smul_q15_scalar(i2[k], 6553i16);
+            let d3r = smul_q15_scalar(r3[k], 6553i16);
+            let d3i = smul_q15_scalar(i3[k], 6553i16);
+            let d4r = smul_q15_scalar(r4[k], 6553i16);
+            let d4i = smul_q15_scalar(i4[k], 6553i16);
+            let (s1r, s1i) = cmul_q15_scalar(d1r, d1i, tw1_r[k], tw1_i[k]);
+            let (s2r, s2i) = cmul_q15_scalar(d2r, d2i, tw2_r[k], tw2_i[k]);
+            let (s3r, s3i) = cmul_q15_scalar(d3r, d3i, tw3_r[k], tw3_i[k]);
+            let (s4r, s4i) = cmul_q15_scalar(d4r, d4i, tw4_r[k], tw4_i[k]);
+            let s7r = s1r.wrapping_add(s4r);
+            let s7i = s1i.wrapping_add(s4i);
+            let s10r = s1r.wrapping_sub(s4r);
+            let s10i = s1i.wrapping_sub(s4i);
+            let s8r = s2r.wrapping_add(s3r);
+            let s8i = s2i.wrapping_add(s3i);
+            let s9r = s2r.wrapping_sub(s3r);
+            let s9i = s2i.wrapping_sub(s3i);
+            r0[k] = s0r.wrapping_add(s7r.wrapping_add(s8r));
+            i0[k] = s0i.wrapping_add(s7i.wrapping_add(s8i));
+            let s5r = s0r.wrapping_add(smul_q15_scalar(s7r, yar)).wrapping_add(smul_q15_scalar(s8r, ybr));
+            let s5i = s0i.wrapping_add(smul_q15_scalar(s7i, yar)).wrapping_add(smul_q15_scalar(s8i, ybr));
+            let s6r = smul_q15_scalar(s10i, yai).wrapping_add(smul_q15_scalar(s9i, ybi));
+            let s6i = 0i16.wrapping_sub(smul_q15_scalar(s10r, yai)).wrapping_sub(smul_q15_scalar(s9r, ybi));
+            let s11r = s0r.wrapping_add(smul_q15_scalar(s7r, ybr)).wrapping_add(smul_q15_scalar(s8r, yar));
+            let s11i = s0i.wrapping_add(smul_q15_scalar(s7i, ybr)).wrapping_add(smul_q15_scalar(s8i, yar));
+            let s12r = 0i16.wrapping_sub(smul_q15_scalar(s10i, ybi)).wrapping_add(smul_q15_scalar(s9i, yai));
+            let s12i = smul_q15_scalar(s10r, ybi).wrapping_sub(smul_q15_scalar(s9r, yai));
+            r1[k] = s5r.wrapping_sub(s6r);
+            i1[k] = s5i.wrapping_sub(s6i);
+            r4[k] = s5r.wrapping_add(s6r);
+            i4[k] = s5i.wrapping_add(s6i);
+            r2[k] = s11r.wrapping_add(s12r);
+            i2[k] = s11i.wrapping_add(s12i);
+            r3[k] = s11r.wrapping_sub(s12r);
+            i3[k] = s11i.wrapping_sub(s12i);
+            k += 1;
+        }
+        base += step;
+    }
+}
+
+pub fn opt_fft_q15(
+    fin: &[[i16; 2]],
+    fout: &mut [[i16; 2]],
+    perm: &[usize],
+    stage_p: &[usize],
+    stage_m: &[usize],
+    stage_fstride: &[usize],
+    stage_tw_off: &[usize],
+    stage_tw_re: &[i16],
+    stage_tw_im: &[i16],
+    base_tw_re: &[i16],
+    base_tw_im: &[i16],
+    inverse: bool,
+)
+    ensures size { length fout.new ≡ length fout.old }
+{
+    let n = fout.len();
+    if n == 0 || n > MAX_STACK_N || fin.len() < n || perm.len() < n
+        || base_tw_re.len() < n || base_tw_im.len() < n
+    {
+        return;
+    }
+    let nstages = stage_p.len();
+    if stage_m.len() < nstages || stage_fstride.len() < nstages || stage_tw_off.len() < nstages {
+        return;
+    }
+    let stw_len = stage_tw_re.len();
+    if stage_tw_im.len() < stw_len {
+        return;
+    }
+    let mut re_buf = [0i16; MAX_STACK_N];
+    let mut im_buf = [0i16; MAX_STACK_N];
+    let (re, _) = re_buf.as_mut_slice().split_at_mut(n);
+    let (im, _) = im_buf.as_mut_slice().split_at_mut(n);
+
+    let mut i: usize = 0;
+    while i < n {
+        let p = perm[i];
+        if p < n {
+            let [x, y] = fin[p];
+            re[i] = x;
+            im[i] = y;
+        }
+        i += 1;
+    }
+
+    let mut s: usize = 0;
+    while s < nstages {
+        let p = stage_p[s];
+        let m = stage_m[s];
+        let fstride = stage_fstride[s];
+        let off = stage_tw_off[s];
+        if m == 0 || p == 0 {
+            return;
+        }
+        if p == 2 {
+            if m <= n / 2 && off <= stw_len && m <= stw_len - off {
+                let tw_r = stage_tw_re.split_at(off).1;
+                let tw_i = stage_tw_im.split_at(off).1;
+                stage_bfly2_q15_split(re, im, tw_r, tw_i, n, m);
+            }
+        } else if p == 3 {
+            let need = m.saturating_mul(2);
+            let epi_idx = fstride.saturating_mul(m);
+            if m <= n / 3 && off <= stw_len && need <= stw_len - off && epi_idx < n {
+                let tw1_r = stage_tw_re.split_at(off).1;
+                let tw1_i = stage_tw_im.split_at(off).1;
+                let tw2_r = stage_tw_re.split_at(off + m).1;
+                let tw2_i = stage_tw_im.split_at(off + m).1;
+                stage_bfly3_q15_split(re, im, tw1_r, tw1_i, tw2_r, tw2_i, base_tw_im[epi_idx], n, m);
+            }
+        } else if p == 4 {
+            let need = m.saturating_mul(3);
+            if m <= n / 4 && off <= stw_len && need <= stw_len - off {
+                let tw_r = stage_tw_re.split_at(off).1;
+                let tw_i = stage_tw_im.split_at(off).1;
+                stage_bfly4_q15_split(re, im, tw_r, tw_i, n, m, inverse);
+            }
+        } else if p == 5 {
+            let need = m.saturating_mul(4);
+            let ya_idx = fstride.saturating_mul(m);
+            let yb_idx = ya_idx.saturating_mul(2);
+            if m <= n / 5 && off <= stw_len && need <= stw_len - off && ya_idx < n && yb_idx < n {
+                let tw1_r = stage_tw_re.split_at(off).1;
+                let tw1_i = stage_tw_im.split_at(off).1;
+                let tw2_r = stage_tw_re.split_at(off + m).1;
+                let tw2_i = stage_tw_im.split_at(off + m).1;
+                let tw3_r = stage_tw_re.split_at(off + 2 * m).1;
+                let tw3_i = stage_tw_im.split_at(off + 2 * m).1;
+                let tw4_r = stage_tw_re.split_at(off + 3 * m).1;
+                let tw4_i = stage_tw_im.split_at(off + 3 * m).1;
+                stage_bfly5_q15_split(
+                    re, im,
+                    tw1_r, tw1_i, tw2_r, tw2_i, tw3_r, tw3_i, tw4_r, tw4_i,
+                    base_tw_re[ya_idx], base_tw_im[ya_idx],
+                    base_tw_re[yb_idx], base_tw_im[yb_idx],
+                    n, m,
+                );
+            }
+        }
+        s += 1;
+    }
+
+    let mut k: usize = 0;
+    while k < n {
+        fout[k] = [re[k], im[k]];
+        k += 1;
+    }
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+#[test]
+fn simd_bfly4_matches_scalar()
+    panics_only_if { ⊤ }
+{
+    let a = f32x8::splat(1.0);
+    let z = f32x8::splat(0.0);
+    let (o0r, o0i, o1r, _, o2r, _, o3r, _) =
+        bfly4_f32x8(a, z, a, z, a, z, a, z, a, z, a, z, a, z, false);
+    let r0 = o0r.to_array();
+    let i0 = o0i.to_array();
+    let r1 = o1r.to_array();
+    let r2 = o2r.to_array();
+    let r3 = o3r.to_array();
+    assert!(r0[0] == 4.0 && i0[0] == 0.0 && r1[0] == 0.0 && r2[0] == 0.0 && r3[0] == 0.0);
+}
+
+#[test]
+fn simd_q15_bfly2_unit()
+    panics_only_if { ⊤ }
+{
+    let a = i16x8::splat(16384i16);
+    let z = i16x8::splat(0i16);
+    let w = i16x8::splat(32767i16);
+    let (o0r, o0i, o1r, o1i) = bfly2_q15_i16x8(a, z, a, z, w, z);
+    let r0 = o0r.to_array();
+    let i0 = o0i.to_array();
+    let r1 = o1r.to_array();
+    let i1 = o1i.to_array();
+    assert!(r0[0] == 16384 && i0[0] == 0 && r1[0] == 0 && i1[0] == 0);
+}

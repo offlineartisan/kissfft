@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+APP="$ROOT/dsp_flow/kissfft/gedk_app"
+PROTO="$ROOT/prototypes"
+
+echo "[1/6] Zero-axiom check on prototypes/kissfft/"
+if grep -rnE '^\s*(pub\s+)?(axiom|postulate)\b|\b(sorry|admit|unproved)\b|proved\s*=\s*False' "$PROTO/kissfft/" "$PROTO/dsp_core/"; then
+    echo "FAIL: axiom/sorry/unproved found in prototypes/kissfft/ or prototypes/dsp_core/" >&2
+    exit 1
+fi
+echo "OK: ZERO_AXIOMS_CONFIRMED"
+
+echo "[2/6] Bazel proofs + tests (nocache) + shared library"
+(
+    cd "$PROTO"
+    bazel test //kissfft/... //dsp_core/... --nocache_test_results
+    bazel build //kissfft:kissfft_bridge //kissfft:libkissfft_rattle.so
+)
+
+echo "[3/6] Cargo fmt check"
+(cd "$APP" && cargo fmt --check)
+
+echo "[4/6] Default zero-Rattle pure-Rust tests (--offline --release)"
+(cd "$APP" && cargo test --offline --release)
+
+echo "[5/6] Rattle-enabled tests across all 6 KISSFFT_RATTLE selectors"
+for sel in rust bfly_f32 fftr bfly_q15 all opt; do
+    echo "  -> KISSFFT_RATTLE=$sel"
+    (cd "$APP" && KISSFFT_RATTLE="$sel" cargo test --offline --release --features rattle --quiet)
+done
+
+echo "[6/6] Bit-exact parity dump (default backport vs Rattle opt)"
+(cd "$APP" && cargo run --offline --release --example parity_dump >/dev/null)
+(cd "$APP" && KISSFFT_RATTLE=opt cargo run --offline --release --features rattle --example parity_dump >/dev/null)
+
+echo "ALL KISSFFT CHECKS PASSED"

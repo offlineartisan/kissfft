@@ -1,0 +1,94 @@
+{
+  "slug": "kissfft",
+  "timestamp_utc": "2026-12-21T14:14:20Z",
+  "pinned_cpu": 0,
+  "rounds": 15,
+  "seed": 20261221,
+  "configs": [
+    "gedk-rust-orig",
+    "gedk-rattle-opt",
+    "gedk-rust-backport"
+  ],
+  "summary": {
+    "cpx_pow2_256": {
+      "orig_ns": 1483,
+      "rattle_opt_ns": 551,
+      "backport_ns": 911,
+      "rattle_speedup": 2.691,
+      "backport_speedup": 1.628,
+      "capture_pct": 61.37
+    },
+    "cpx_mixed_360": {
+      "orig_ns": 2354,
+      "rattle_opt_ns": 1533,
+      "backport_ns": 1803,
+      "rattle_speedup": 1.536,
+      "backport_speedup": 1.306,
+      "capture_pct": 67.11
+    },
+    "cpx_generic_210": {
+      "orig_ns": 2264,
+      "rattle_opt_ns": 2014,
+      "backport_ns": 2074,
+      "rattle_speedup": 1.124,
+      "backport_speedup": 1.092,
+      "capture_pct": 76.0
+    },
+    "cpx_batch_64x1024": {
+      "orig_ns": 446943,
+      "rattle_opt_ns": 119615,
+      "backport_ns": 272022,
+      "rattle_speedup": 3.737,
+      "backport_speedup": 1.643,
+      "capture_pct": 53.44
+    },
+    "real_256_fwd_inv": {
+      "orig_ns": 2184,
+      "rattle_opt_ns": 831,
+      "backport_ns": 1272,
+      "rattle_speedup": 2.628,
+      "backport_speedup": 1.717,
+      "capture_pct": 67.41
+    },
+    "real_360_fwd": {
+      "orig_ns": 1462,
+      "rattle_opt_ns": 842,
+      "backport_ns": 1112,
+      "rattle_speedup": 1.736,
+      "backport_speedup": 1.315,
+      "capture_pct": 56.45
+    },
+    "cpx_2d_16x24": {
+      "orig_ns": 3777,
+      "rattle_opt_ns": 2675,
+      "backport_ns": 3416,
+      "rattle_speedup": 1.412,
+      "backport_speedup": 1.106,
+      "capture_pct": 32.76
+    },
+    "q15_pow2_256": {
+      "orig_ns": 2786,
+      "rattle_opt_ns": 831,
+      "backport_ns": 1984,
+      "rattle_speedup": 3.353,
+      "backport_speedup": 1.404,
+      "capture_pct": 41.02
+    },
+    "q15_mixed_360": {
+      "orig_ns": 4719,
+      "rattle_opt_ns": 2986,
+      "backport_ns": 3306,
+      "rattle_speedup": 1.58,
+      "backport_speedup": 1.427,
+      "capture_pct": 81.53
+    },
+    "e2e_suite": {
+      "orig_ns": 470948,
+      "rattle_opt_ns": 134914,
+      "backport_ns": 299715,
+      "rattle_speedup": 3.491,
+      "backport_speedup": 1.571,
+      "capture_pct": 50.96
+    }
+  }
+}

@@ -1,0 +1,32 @@
+load("@rattle//bazel:rules.bzl", "rattle_exports", "rattle_join", "rattle_library")
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+
+rattle_library(
+    name = "kissfft_bridge",
+    deps = [
+        "//kissfft/bfly_f32:kissfft_bfly_f32",
+        "//kissfft/bfly_q15:kissfft_bfly_q15",
+        "//kissfft/fftr:kissfft_fftr",
+        "//kissfft/opt_fft:kissfft_opt_fft",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_exports(name = "exports", crate = ":kissfft_bridge")
+
+cc_binary(
+    name = "image",
+    linkshared = True,
+    # Gold labels exports as local in .gnu.version, which mold rejects.
+    linkopts = ["-fuse-ld=bfd"],
+    tags = ["manual"],
+    deps = [":exports"],
+)
+
+rattle_join(
+    name = "libkissfft_rattle.so",
+    crate = ":kissfft_bridge",
+    image = ":image",
+    o3 = True,
+    whole_program = True,
+)

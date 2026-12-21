@@ -1,0 +1,149 @@
+-- Exact Regime A (ℤ / Q15) specifications for KissFFT FIXED_POINT=16 butterflies.
+
+from Prim.Native.Nat use bit_and, ℕ, ◌^◌
+pub from Rattle.core.specs.Numbers.Int use shifted_right, signed, unsigned, wrapped
+from RattleIntegers.Integer use floor_div, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌
+from std.Bool use Bool, cond
+from std.Path use ◌≡◌
+
+abbrev pub w16 : ℤ → ℤ
+w16 x = wrapped 16 x
+
+abbrev pub w32 : ℤ → ℤ
+w32 x = wrapped 32 x
+
+abbrev pub sround_q15 : ℤ → ℤ
+sround_q15 x = signed 16 (bit_and (unsigned 32 (floor_div (w32 (x +ℤ pos 16384)) (2 ^ 15))) 65535)
+
+abbrev pub smul_q15 : ℤ → ℤ → ℤ
+smul_q15 a b = sround_q15 (w32 (a *ℤ b))
+
+abbrev pub cmul_q15 : ℤ → ℤ → ℤ → ℤ → ℤ × ℤ
+cmul_q15 ar ai br bi =
+    ( sround_q15 (w32 (w32 (ar *ℤ br) -ℤ w32 (ai *ℤ bi)))
+    , sround_q15 (w32 (w32 (ar *ℤ bi) +ℤ w32 (ai *ℤ br)))
+    )
+
+abbrev pub bfly2_step_q15 : (f0r f0i f1r f1i twr twi : ℤ) → ℤ × ℤ × ℤ × ℤ
+bfly2_step_q15 f0r f0i f1r f1i twr twi =
+    let s0r = smul_q15 f0r (pos 16383) in
+    let s0i = smul_q15 f0i (pos 16383) in
+    let s1r = smul_q15 f1r (pos 16383) in
+    let s1i = smul_q15 f1i (pos 16383) in
+    let t = cmul_q15 s1r s1i twr twi in
+    ( w16 (s0r +ℤ t.0)
+    , w16 (s0i +ℤ t.1)
+    , w16 (s0r -ℤ t.0)
+    , w16 (s0i -ℤ t.1)
+    )
+
+abbrev pub bfly3_step_q15 :
+    (f0r f0i f1r f1i f2r f2i tw1r tw1i tw2r tw2i epi3i : ℤ)
+    → ℤ × ℤ × ℤ × ℤ × ℤ × ℤ
+bfly3_step_q15 f0r f0i f1r f1i f2r f2i tw1r tw1i tw2r tw2i epi3i =
+    let d0r = smul_q15 f0r (pos 10922) in
+    let d0i = smul_q15 f0i (pos 10922) in
+    let d1r = smul_q15 f1r (pos 10922) in
+    let d1i = smul_q15 f1i (pos 10922) in
+    let d2r = smul_q15 f2r (pos 10922) in
+    let d2i = smul_q15 f2i (pos 10922) in
+    let s1 = cmul_q15 d1r d1i tw1r tw1i in
+    let s2 = cmul_q15 d2r d2i tw2r tw2i in
+    let s3r = w16 (s1.0 +ℤ s2.0) in
+    let s3i = w16 (s1.1 +ℤ s2.1) in
+    let s0raw_r = w16 (s1.0 -ℤ s2.0) in
+    let s0raw_i = w16 (s1.1 -ℤ s2.1) in
+    let fmr = w16 (d0r -ℤ floor_div s3r (2 ^ 1)) in
+    let fmi = w16 (d0i -ℤ floor_div s3i (2 ^ 1)) in
+    let s0r = smul_q15 s0raw_r epi3i in
+    let s0i = smul_q15 s0raw_i epi3i in
+    ( w16 (d0r +ℤ s3r)
+    , w16 (d0i +ℤ s3i)
+    , w16 (fmr -ℤ s0i)
+    , w16 (fmi +ℤ s0r)
+    , w16 (fmr +ℤ s0i)
+    , w16 (fmi -ℤ s0r)
+    )
+
+abbrev pub bfly4_step_q15 :
+    (f0r f0i f1r f1i f2r f2i f3r f3i tw1r tw1i tw2r tw2i tw3r tw3i : ℤ)
+    → Bool
+    → ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ
+bfly4_step_q15 f0r f0i f1r f1i f2r f2i f3r f3i tw1r tw1i tw2r tw2i tw3r tw3i inverse =
+    let d0r = smul_q15 f0r (pos 8191) in
+    let d0i = smul_q15 f0i (pos 8191) in
+    let d1r = smul_q15 f1r (pos 8191) in
+    let d1i = smul_q15 f1i (pos 8191) in
+    let d2r = smul_q15 f2r (pos 8191) in
+    let d2i = smul_q15 f2i (pos 8191) in
+    let d3r = smul_q15 f3r (pos 8191) in
+    let d3i = smul_q15 f3i (pos 8191) in
+    let s0 = cmul_q15 d1r d1i tw1r tw1i in
+    let s1 = cmul_q15 d2r d2i tw2r tw2i in
+    let s2 = cmul_q15 d3r d3i tw3r tw3i in
+    let s5r = w16 (d0r -ℤ s1.0) in
+    let s5i = w16 (d0i -ℤ s1.1) in
+    let fpr = w16 (d0r +ℤ s1.0) in
+    let fpi = w16 (d0i +ℤ s1.1) in
+    let s3r = w16 (s0.0 +ℤ s2.0) in
+    let s3i = w16 (s0.1 +ℤ s2.1) in
+    let s4r = w16 (s0.0 -ℤ s2.0) in
+    let s4i = w16 (s0.1 -ℤ s2.1) in
+    let out0r = w16 (fpr +ℤ s3r) in
+    let out0i = w16 (fpi +ℤ s3i) in
+    let out2r = w16 (fpr -ℤ s3r) in
+    let out2i = w16 (fpi -ℤ s3i) in
+    let out1r = cond inverse (w16 (s5r -ℤ s4i)) (w16 (s5r +ℤ s4i)) in
+    let out1i = cond inverse (w16 (s5i +ℤ s4r)) (w16 (s5i -ℤ s4r)) in
+    let out3r = cond inverse (w16 (s5r +ℤ s4i)) (w16 (s5r -ℤ s4i)) in
+    let out3i = cond inverse (w16 (s5i -ℤ s4r)) (w16 (s5i +ℤ s4r)) in
+    (out0r, out0i, out1r, out1i, out2r, out2i, out3r, out3i)
+
+abbrev pub bfly5_step_q15 :
+    (f0r f0i f1r f1i f2r f2i f3r f3i f4r f4i
+     tw1r tw1i tw2r tw2i tw3r tw3i tw4r tw4i yar yai ybr ybi : ℤ)
+    → ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ
+bfly5_step_q15 f0r f0i f1r f1i f2r f2i f3r f3i f4r f4i tw1r tw1i tw2r tw2i tw3r tw3i tw4r tw4i yar yai ybr ybi =
+    let s0r = smul_q15 f0r (pos 6553) in
+    let s0i = smul_q15 f0i (pos 6553) in
+    let d1r = smul_q15 f1r (pos 6553) in
+    let d1i = smul_q15 f1i (pos 6553) in
+    let d2r = smul_q15 f2r (pos 6553) in
+    let d2i = smul_q15 f2i (pos 6553) in
+    let d3r = smul_q15 f3r (pos 6553) in
+    let d3i = smul_q15 f3i (pos 6553) in
+    let d4r = smul_q15 f4r (pos 6553) in
+    let d4i = smul_q15 f4i (pos 6553) in
+    let s1 = cmul_q15 d1r d1i tw1r tw1i in
+    let s2 = cmul_q15 d2r d2i tw2r tw2i in
+    let s3 = cmul_q15 d3r d3i tw3r tw3i in
+    let s4 = cmul_q15 d4r d4i tw4r tw4i in
+    let s7r = w16 (s1.0 +ℤ s4.0) in
+    let s7i = w16 (s1.1 +ℤ s4.1) in
+    let s10r = w16 (s1.0 -ℤ s4.0) in
+    let s10i = w16 (s1.1 -ℤ s4.1) in
+    let s8r = w16 (s2.0 +ℤ s3.0) in
+    let s8i = w16 (s2.1 +ℤ s3.1) in
+    let s9r = w16 (s2.0 -ℤ s3.0) in
+    let s9i = w16 (s2.1 -ℤ s3.1) in
+    let out0r = w16 (s0r +ℤ w16 (s7r +ℤ s8r)) in
+    let out0i = w16 (s0i +ℤ w16 (s7i +ℤ s8i)) in
+    let s5r = w16 (w16 (s0r +ℤ smul_q15 s7r yar) +ℤ smul_q15 s8r ybr) in
+    let s5i = w16 (w16 (s0i +ℤ smul_q15 s7i yar) +ℤ smul_q15 s8i ybr) in
+    let s6r = w16 (smul_q15 s10i yai +ℤ smul_q15 s9i ybi) in
+    let s6i = w16 (w16 (pos 0 -ℤ smul_q15 s10r yai) -ℤ smul_q15 s9r ybi) in
+    let s11r = w16 (w16 (s0r +ℤ smul_q15 s7r ybr) +ℤ smul_q15 s8r yar) in
+    let s11i = w16 (w16 (s0i +ℤ smul_q15 s7i ybr) +ℤ smul_q15 s8i yar) in
+    let s12r = w16 (w16 (pos 0 -ℤ smul_q15 s10i ybi) +ℤ smul_q15 s9i yai) in
+    let s12i = w16 (smul_q15 s10r ybi -ℤ smul_q15 s9r yai) in
+    ( out0r
+    , out0i
+    , w16 (s5r -ℤ s6r)
+    , w16 (s5i -ℤ s6i)
+    , w16 (s11r +ℤ s12r)
+    , w16 (s11i +ℤ s12i)
+    , w16 (s11r -ℤ s12r)
+    , w16 (s11i -ℤ s12i)
+    , w16 (s5r +ℤ s6r)
+    , w16 (s5i +ℤ s6i)
+    )

@@ -1,0 +1,152 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Proved real-to-complex / complex-to-real Hermitian packing & unpacking (`kiss_fftr.c`).
+
+use core::ops::{Add, Mul, Neg, Sub};
+
+ghost { from RattleIeee.Arithmetic use add, mul, sub };
+ghost { from RattleIeee.Float use binary32, canonicalize, neg };
+
+// Exact binary32 scalar helpers and the complex multiply, with contracts, come from `dsp_core`.
+use dsp_core::{add32, cmul32, mul32, neg32, sub32};
+
+#[inline(always)]
+pub fn fftr_step(
+    fpkr: f32,
+    fpki: f32,
+    fpnkr: f32,
+    fpnki: f32,
+    twr: f32,
+    twi: f32,
+    half: f32,
+) -> (f32, f32, f32, f32)
+    ensures {
+        (
+            canonicalize result.0,
+            canonicalize result.1,
+            canonicalize result.2,
+            canonicalize result.3,
+        ) ≡ specs.fftr_step32 fpkr fpki fpnkr fpnki twr twi half
+    }
+{
+    let nfpnki = neg32(fpnki);
+    let f1kr = add32(fpkr, fpnkr);
+    let f1ki = add32(fpki, nfpnki);
+    let f2kr = sub32(fpkr, fpnkr);
+    let f2ki = sub32(fpki, nfpnki);
+    let (tw_r, tw_i) = cmul32(f2kr, f2ki, twr, twi);
+    (
+        mul32(add32(f1kr, tw_r), half),
+        mul32(add32(f1ki, tw_i), half),
+        mul32(sub32(f1kr, tw_r), half),
+        mul32(sub32(tw_i, f1ki), half),
+    )
+}
+
+#[inline(always)]
+pub fn fftri_step(
+    fkr: f32,
+    fki: f32,
+    fnkcr: f32,
+    fnkci: f32,
+    twr: f32,
+    twi: f32,
+    neg_one: f32,
+) -> (f32, f32, f32, f32)
+    ensures {
+        (
+            canonicalize result.0,
+            canonicalize result.1,
+            canonicalize result.2,
+            canonicalize result.3,
+        ) ≡ specs.fftri_step32 fkr fki fnkcr fnkci twr twi neg_one
+    }
+{
+    let nfnkci = neg32(fnkci);
+    let fekr = add32(fkr, fnkcr);
+    let feki = add32(fki, nfnkci);
+    let tmpr = sub32(fkr, fnkcr);
+    let tmpi = sub32(fki, nfnkci);
+    let (fokr, foki) = cmul32(tmpr, tmpi, twr, twi);
+    (
+        add32(fekr, fokr),
+        add32(feki, foki),
+        sub32(fekr, fokr),
+        mul32(sub32(feki, foki), neg_one),
+    )
+}
+
+pub fn fftr_unpack(tmpbuf: &[[f32; 2]], super_twiddles: &[[f32; 2]], freqdata: &mut [[f32; 2]])
+    ensures size { length freqdata.new ≡ length freqdata.old }
+    ensures invalid {
+        (length tmpbuf.now ≡ 0 ⊎ length freqdata.old ≢ length tmpbuf.now + 1)
+        → freqdata.new ≡ freqdata.old
+    }
+{
+    let ncfft = tmpbuf.len();
+    if ncfft == 0 || freqdata.len() == 0 || freqdata.len() - 1 != ncfft {
+        return;
+    }
+    let half = ncfft / 2;
+    if super_twiddles.len() < half {
+        return;
+    }
+    let [tdcr, tdci] = tmpbuf[0];
+    freqdata[0] = [add32(tdcr, tdci), 0.0];
+    freqdata[ncfft] = [sub32(tdcr, tdci), 0.0];
+
+    let mut k: usize = 1;
+    while k <= half {
+        let [fpkr, fpki] = tmpbuf[k];
+        let [fpnkr, fpnki] = tmpbuf[ncfft - k];
+        let [twr, twi] = super_twiddles[k - 1];
+        let (o1r, o1i, o2r, o2i) = fftr_step(fpkr, fpki, fpnkr, fpnki, twr, twi, 0.5);
+        freqdata[k] = [o1r, o1i];
+        freqdata[ncfft - k] = [o2r, o2i];
+        k += 1;
+    }
+}
+
+pub fn fftri_pack(freqdata: &[[f32; 2]], super_twiddles: &[[f32; 2]], tmpbuf: &mut [[f32; 2]])
+    ensures size { length tmpbuf.new ≡ length tmpbuf.old }
+    ensures invalid {
+        (length tmpbuf.old ≡ 0 ⊎ length freqdata.now ≢ length tmpbuf.old + 1)
+        → tmpbuf.new ≡ tmpbuf.old
+    }
+{
+    let ncfft = tmpbuf.len();
+    if ncfft == 0 || freqdata.len() == 0 || freqdata.len() - 1 != ncfft {
+        return;
+    }
+    let half = ncfft / 2;
+    if super_twiddles.len() < half {
+        return;
+    }
+    let dcr = freqdata[0][0];
+    let nyqr = freqdata[ncfft][0];
+    tmpbuf[0] = [add32(dcr, nyqr), sub32(dcr, nyqr)];
+
+    let mut k: usize = 1;
+    while k <= half {
+        let [fkr, fki] = freqdata[k];
+        let [fnkcr, fnkci] = freqdata[ncfft - k];
+        let [twr, twi] = super_twiddles[k - 1];
+        let (o1r, o1i, o2r, o2i) = fftri_step(fkr, fki, fnkcr, fnkci, twr, twi, -1.0);
+        tmpbuf[k] = [o1r, o1i];
+        tmpbuf[ncfft - k] = [o2r, o2i];
+        k += 1;
+    }
+}
+
+#[test]
+fn fftr_dc_nyquist()
+    panics_only_if { ⊤ }
+{
+    let tmp = [[3.0f32, 1.0], [0.0, 0.0]];
+    let tw = [[-1.0f32, 0.0]];
+    let mut freq = [[0.0f32; 2]; 3];
+    fftr_unpack(&tmp, &tw, &mut freq);
+    assert!(freq[0][0] == 4.0 && freq[0][1] == 0.0);
+    assert!(freq[2][0] == 2.0 && freq[2][1] == 0.0);
+}

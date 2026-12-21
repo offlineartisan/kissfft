@@ -1,0 +1,274 @@
+//! C entry points for KissFFT Rattle kernels.
+#![targets("x86_64-linux")]
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kf_rattle_bfly2(
+    fout: &mut [[f32; 2]],
+    fstride: usize,
+    twiddles: &[[f32; 2]],
+    m: usize,
+) {
+    kissfft_bfly_f32::bfly2(fout, fstride, twiddles, m);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kf_rattle_bfly3(
+    fout: &mut [[f32; 2]],
+    fstride: usize,
+    twiddles: &[[f32; 2]],
+    m: usize,
+) {
+    kissfft_bfly_f32::bfly3(fout, fstride, twiddles, m);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kf_rattle_bfly4(
+    fout: &mut [[f32; 2]],
+    fstride: usize,
+    twiddles: &[[f32; 2]],
+    m: usize,
+    inverse: bool,
+) {
+    kissfft_bfly_f32::bfly4(fout, fstride, twiddles, m, inverse);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kf_rattle_bfly5(
+    fout: &mut [[f32; 2]],
+    fstride: usize,
+    twiddles: &[[f32; 2]],
+    m: usize,
+) {
+    kissfft_bfly_f32::bfly5(fout, fstride, twiddles, m);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kf_rattle_bfly_generic(
+    fout: &mut [[f32; 2]],
+    fstride: usize,
+    twiddles: &[[f32; 2]],
+    norig: usize,
+    m: usize,
+    p: usize,
+    scratch: &mut [[f32; 2]],
+) {
+    kissfft_bfly_f32::bfly_generic(fout, fstride, twiddles, norig, m, p, scratch);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kf_rattle_fftr_unpack(
+    tmpbuf: &[[f32; 2]],
+    super_twiddles: &[[f32; 2]],
+    freqdata: &mut [[f32; 2]],
+) {
+    kissfft_fftr::fftr_unpack(tmpbuf, super_twiddles, freqdata);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kf_rattle_fftri_pack(
+    freqdata: &[[f32; 2]],
+    super_twiddles: &[[f32; 2]],
+    tmpbuf: &mut [[f32; 2]],
+) {
+    kissfft_fftr::fftri_pack(freqdata, super_twiddles, tmpbuf);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kf_rattle_bfly2_q15(
+    fout: &mut [[i16; 2]],
+    fstride: usize,
+    twiddles: &[[i16; 2]],
+    m: usize,
+) {
+    kissfft_bfly_q15::bfly2_q15(fout, fstride, twiddles, m);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kf_rattle_bfly3_q15(
+    fout: &mut [[i16; 2]],
+    fstride: usize,
+    twiddles: &[[i16; 2]],
+    m: usize,
+) {
+    kissfft_bfly_q15::bfly3_q15(fout, fstride, twiddles, m);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kf_rattle_bfly4_q15(
+    fout: &mut [[i16; 2]],
+    fstride: usize,
+    twiddles: &[[i16; 2]],
+    m: usize,
+    inverse: bool,
+) {
+    kissfft_bfly_q15::bfly4_q15(fout, fstride, twiddles, m, inverse);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kf_rattle_bfly5_q15(
+    fout: &mut [[i16; 2]],
+    fstride: usize,
+    twiddles: &[[i16; 2]],
+    m: usize,
+) {
+    kissfft_bfly_q15::bfly5_q15(fout, fstride, twiddles, m);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kf_rattle_bfly_generic_q15(
+    fout: &mut [[i16; 2]],
+    fstride: usize,
+    twiddles: &[[i16; 2]],
+    norig: usize,
+    m: usize,
+    p: usize,
+    scratch: &mut [[i16; 2]],
+) {
+    kissfft_bfly_q15::bfly_generic_q15(fout, fstride, twiddles, norig, m, p, scratch);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kf_rattle_opt_fft_f32(
+    fin: &[[f32; 2]],
+    fout: &mut [[f32; 2]],
+    in_stride: usize,
+    perm: &[usize],
+    stage_p: &[usize],
+    stage_m: &[usize],
+    stage_fstride: &[usize],
+    stage_tw_off: &[usize],
+    stage_tw_re: &[f32],
+    stage_tw_im: &[f32],
+    base_tw_re: &[f32],
+    base_tw_im: &[f32],
+    inverse: bool,
+) {
+    kissfft_opt_fft::opt_fft_f32(
+        fin, fout, in_stride, perm, stage_p, stage_m, stage_fstride, stage_tw_off,
+        stage_tw_re, stage_tw_im, base_tw_re, base_tw_im, inverse,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kf_rattle_opt_fft_f32_batch(
+    fin: &[[f32; 2]],
+    fout: &mut [[f32; 2]],
+    frames: usize,
+    n: usize,
+    perm: &[usize],
+    stage_p: &[usize],
+    stage_m: &[usize],
+    stage_fstride: &[usize],
+    stage_tw_off: &[usize],
+    stage_tw_re: &[f32],
+    stage_tw_im: &[f32],
+    base_tw_re: &[f32],
+    base_tw_im: &[f32],
+    inverse: bool,
+) {
+    kissfft_opt_fft::opt_fft_f32_batch(
+        fin, fout, frames, n, perm, stage_p, stage_m, stage_fstride, stage_tw_off,
+        stage_tw_re, stage_tw_im, base_tw_re, base_tw_im, inverse,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kf_rattle_opt_fftr_forward(
+    timedata: &[f32],
+    freqdata: &mut [[f32; 2]],
+    perm: &[usize],
+    stage_p: &[usize],
+    stage_m: &[usize],
+    stage_fstride: &[usize],
+    stage_tw_off: &[usize],
+    stage_tw_re: &[f32],
+    stage_tw_im: &[f32],
+    base_tw_re: &[f32],
+    base_tw_im: &[f32],
+    super_tw_re: &[f32],
+    super_tw_im: &[f32],
+) {
+    kissfft_opt_fft::opt_fftr_forward(
+        timedata, freqdata, perm, stage_p, stage_m, stage_fstride, stage_tw_off,
+        stage_tw_re, stage_tw_im, base_tw_re, base_tw_im, super_tw_re, super_tw_im,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kf_rattle_opt_fftr_inverse(
+    freqdata: &[[f32; 2]],
+    timedata: &mut [f32],
+    perm: &[usize],
+    stage_p: &[usize],
+    stage_m: &[usize],
+    stage_fstride: &[usize],
+    stage_tw_off: &[usize],
+    stage_tw_re: &[f32],
+    stage_tw_im: &[f32],
+    base_tw_re: &[f32],
+    base_tw_im: &[f32],
+    super_tw_re: &[f32],
+    super_tw_im: &[f32],
+) {
+    kissfft_opt_fft::opt_fftr_inverse(
+        freqdata, timedata, perm, stage_p, stage_m, stage_fstride, stage_tw_off,
+        stage_tw_re, stage_tw_im, base_tw_re, base_tw_im, super_tw_re, super_tw_im,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kf_rattle_opt_fft_2d_f32(
+    fin: &[[f32; 2]],
+    fout: &mut [[f32; 2]],
+    d0: usize,
+    d1: usize,
+    perm0: &[usize],
+    stage_p0: &[usize],
+    stage_m0: &[usize],
+    stage_fstride0: &[usize],
+    stage_tw_off0: &[usize],
+    stage_tw_re0: &[f32],
+    stage_tw_im0: &[f32],
+    base_tw_re0: &[f32],
+    base_tw_im0: &[f32],
+    perm1: &[usize],
+    stage_p1: &[usize],
+    stage_m1: &[usize],
+    stage_fstride1: &[usize],
+    stage_tw_off1: &[usize],
+    stage_tw_re1: &[f32],
+    stage_tw_im1: &[f32],
+    base_tw_re1: &[f32],
+    base_tw_im1: &[f32],
+    inverse: bool,
+) {
+    kissfft_opt_fft::opt_fft_2d_f32(
+        fin, fout, d0, d1,
+        perm0, stage_p0, stage_m0, stage_fstride0, stage_tw_off0,
+        stage_tw_re0, stage_tw_im0, base_tw_re0, base_tw_im0,
+        perm1, stage_p1, stage_m1, stage_fstride1, stage_tw_off1,
+        stage_tw_re1, stage_tw_im1, base_tw_re1, base_tw_im1,
+        inverse,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kf_rattle_opt_fft_q15(
+    fin: &[[i16; 2]],
+    fout: &mut [[i16; 2]],
+    perm: &[usize],
+    stage_p: &[usize],
+    stage_m: &[usize],
+    stage_fstride: &[usize],
+    stage_tw_off: &[usize],
+    stage_tw_re: &[i16],
+    stage_tw_im: &[i16],
+    base_tw_re: &[i16],
+    base_tw_im: &[i16],
+    inverse: bool,
+) {
+    kissfft_opt_fft::opt_fft_q15(
+        fin, fout, perm, stage_p, stage_m, stage_fstride, stage_tw_off,
+        stage_tw_re, stage_tw_im, base_tw_re, base_tw_im, inverse,
+    );
+}

@@ -1,0 +1,13 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "kissfft_bfly_q15",
+    deps = ["@rattle//library/std"],
+    visibility = ["//kissfft:__subpackages__"],
+)
+
+rattle_test(
+    name = "kissfft_bfly_q15_test",
+    size = "small",
+    crate = ":kissfft_bfly_q15",
+)

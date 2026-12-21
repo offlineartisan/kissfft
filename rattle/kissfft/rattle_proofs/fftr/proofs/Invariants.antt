@@ -1,0 +1,19 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.kissfft_fftr.crate.given use fftr_unpack-given, fftri_pack-given
+from native.List use length
+from std.Path use ◌≡◌
+
+abbrev pub fftr_unpack {𝓁} : fftr_unpack-given {𝓁, _}
+fftr_unpack = record {
+  loop-k = λ now. (1 ≤ now.k) × (now.k ≤ now.half + 1) × (length now.freqdata.old ≡ length now.args.freqdata.old);
+  loop-k-measure = λ now. now.half + 1 - now.k;
+}
+
+abbrev pub fftri_pack {𝓁} : fftri_pack-given {𝓁, _}
+fftri_pack = record {
+  loop-k = λ now. (1 ≤ now.k) × (now.k ≤ now.half + 1) × (length now.tmpbuf.old ≡ length now.args.tmpbuf.old);
+  loop-k-measure = λ now. now.half + 1 - now.k;
+}

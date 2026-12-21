@@ -1,0 +1,36 @@
+-- Formal IEEE-754 binary32 specifications for KissFFT real Hermitian pack/unpack (`kiss_fftr.c`).
+
+from RattleIeee.Arithmetic use add, mul, sub
+pub from Rattle.dsp_core.specs use cmul32
+pub from RattleIeee.Float use Float, Format, binary32, canonicalize, neg
+from std.Path use ◌≡◌
+
+abbrev pub fftr_step32 :
+    (fpkr fpki fpnkr fpnki twr twi half : Float) → Float × Float × Float × Float
+fftr_step32 fpkr fpki fpnkr fpnki twr twi half =
+    let nfpnki = neg fpnki in
+    let f1kr = add binary32 fpkr fpnkr in
+    let f1ki = add binary32 fpki nfpnki in
+    let f2kr = sub binary32 fpkr fpnkr in
+    let f2ki = sub binary32 fpki nfpnki in
+    let tw = cmul32 f2kr f2ki twr twi in
+    ( mul binary32 (add binary32 f1kr tw.0) half
+    , mul binary32 (add binary32 f1ki tw.1) half
+    , mul binary32 (sub binary32 f1kr tw.0) half
+    , mul binary32 (sub binary32 tw.1 f1ki) half
+    )
+
+abbrev pub fftri_step32 :
+    (fkr fki fnkcr fnkci twr twi neg_one : Float) → Float × Float × Float × Float
+fftri_step32 fkr fki fnkcr fnkci twr twi neg_one =
+    let nfnkci = neg fnkci in
+    let fekr = add binary32 fkr fnkcr in
+    let feki = add binary32 fki nfnkci in
+    let tmpr = sub binary32 fkr fnkcr in
+    let tmpi = sub binary32 fki nfnkci in
+    let fok = cmul32 tmpr tmpi twr twi in
+    ( add binary32 fekr fok.0
+    , add binary32 feki fok.1
+    , sub binary32 fekr fok.0
+    , mul binary32 (sub binary32 feki fok.1) neg_one
+    )

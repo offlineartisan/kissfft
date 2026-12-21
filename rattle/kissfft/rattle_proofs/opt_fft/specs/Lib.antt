@@ -1,0 +1,209 @@
+-- Formal specifications for optimized KissFFT SIMD kernels (`f32x8`/`f32x4` & `i16x8`/`i32x8`).
+-- Exact IEEE-754 binary32 (Regime B, no FMA contraction) and exact ℤ Q15 (Regime A, 0 LSB).
+
+from Prim.Native.Nat use ℕ, ◌^◌
+from Rattle.core.specs.Numbers.Simd use i16 as simd_i16, i32 as simd_i32
+from RattleIeee.Arithmetic use add, mul, sub
+pub from RattleIeee.Float use Float, Format, binary32, canonical_nan, canonicalize, neg
+from RattleIntegers.Integer use floor_div, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌
+from RattleLanguage.Operators use wrap
+from RattleLanguage.Syntax use IntTy
+from native.List use get_or
+from std.Bool use Bool, cond
+from std.List use List
+from std.Path use ◌≡◌
+
+-- Lanes and the complex multiply are dsp_core's, so its kernels' contracts name the same functions.
+pub from Rattle.dsp_core.specs use clane_f32, cmul32, lane_f32, lane_z
+
+abbrev pub bfly2_step32 :
+    (f0r f0i f1r f1i twr twi : Float) → Float × Float × Float × Float
+bfly2_step32 f0r f0i f1r f1i twr twi =
+    let t = cmul32 f1r f1i twr twi in
+    ( add binary32 f0r t.0
+    , add binary32 f0i t.1
+    , sub binary32 f0r t.0
+    , sub binary32 f0i t.1
+    )
+
+abbrev pub bfly3_step32 :
+    (f0r f0i f1r f1i f2r f2i tw1r tw1i tw2r tw2i epi3i half : Float)
+    → Float × Float × Float × Float × Float × Float
+bfly3_step32 f0r f0i f1r f1i f2r f2i tw1r tw1i tw2r tw2i epi3i half =
+    let s1 = cmul32 f1r f1i tw1r tw1i in
+    let s2 = cmul32 f2r f2i tw2r tw2i in
+    let s3r = add binary32 s1.0 s2.0 in
+    let s3i = add binary32 s1.1 s2.1 in
+    let s0raw_r = sub binary32 s1.0 s2.0 in
+    let s0raw_i = sub binary32 s1.1 s2.1 in
+    let fmr = sub binary32 f0r (mul binary32 s3r half) in
+    let fmi = sub binary32 f0i (mul binary32 s3i half) in
+    let s0r = mul binary32 s0raw_r epi3i in
+    let s0i = mul binary32 s0raw_i epi3i in
+    ( add binary32 f0r s3r
+    , add binary32 f0i s3i
+    , sub binary32 fmr s0i
+    , add binary32 fmi s0r
+    , add binary32 fmr s0i
+    , sub binary32 fmi s0r
+    )
+
+abbrev pub bfly4_step32 :
+    (f0r f0i f1r f1i f2r f2i f3r f3i tw1r tw1i tw2r tw2i tw3r tw3i : Float)
+    → Bool
+    → Float × Float × Float × Float × Float × Float × Float × Float
+bfly4_step32 f0r f0i f1r f1i f2r f2i f3r f3i tw1r tw1i tw2r tw2i tw3r tw3i inverse =
+    let s0 = cmul32 f1r f1i tw1r tw1i in
+    let s1 = cmul32 f2r f2i tw2r tw2i in
+    let s2 = cmul32 f3r f3i tw3r tw3i in
+    let s5r = sub binary32 f0r s1.0 in
+    let s5i = sub binary32 f0i s1.1 in
+    let fpr = add binary32 f0r s1.0 in
+    let fpi = add binary32 f0i s1.1 in
+    let s3r = add binary32 s0.0 s2.0 in
+    let s3i = add binary32 s0.1 s2.1 in
+    let s4r = sub binary32 s0.0 s2.0 in
+    let s4i = sub binary32 s0.1 s2.1 in
+    let out0r = add binary32 fpr s3r in
+    let out0i = add binary32 fpi s3i in
+    let out2r = sub binary32 fpr s3r in
+    let out2i = sub binary32 fpi s3i in
+    let out1r = cond inverse (sub binary32 s5r s4i) (add binary32 s5r s4i) in
+    let out1i = cond inverse (add binary32 s5i s4r) (sub binary32 s5i s4r) in
+    let out3r = cond inverse (add binary32 s5r s4i) (sub binary32 s5r s4i) in
+    let out3i = cond inverse (sub binary32 s5i s4r) (add binary32 s5i s4r) in
+    (out0r, out0i, out1r, out1i, out2r, out2i, out3r, out3i)
+
+abbrev pub bfly5_step32 :
+    (f0r f0i f1r f1i f2r f2i f3r f3i f4r f4i
+     tw1r tw1i tw2r tw2i tw3r tw3i tw4r tw4i yar yai ybr ybi : Float)
+    → Float × Float × Float × Float × Float × Float × Float × Float × Float × Float
+bfly5_step32 f0r f0i f1r f1i f2r f2i f3r f3i f4r f4i tw1r tw1i tw2r tw2i tw3r tw3i tw4r tw4i yar yai ybr ybi =
+    let s1 = cmul32 f1r f1i tw1r tw1i in
+    let s2 = cmul32 f2r f2i tw2r tw2i in
+    let s3 = cmul32 f3r f3i tw3r tw3i in
+    let s4 = cmul32 f4r f4i tw4r tw4i in
+    let s7r = add binary32 s1.0 s4.0 in
+    let s7i = add binary32 s1.1 s4.1 in
+    let s10r = sub binary32 s1.0 s4.0 in
+    let s10i = sub binary32 s1.1 s4.1 in
+    let s8r = add binary32 s2.0 s3.0 in
+    let s8i = add binary32 s2.1 s3.1 in
+    let s9r = sub binary32 s2.0 s3.0 in
+    let s9i = sub binary32 s2.1 s3.1 in
+    let out0r = add binary32 f0r (add binary32 s7r s8r) in
+    let out0i = add binary32 f0i (add binary32 s7i s8i) in
+    let s5r = add binary32 (add binary32 f0r (mul binary32 s7r yar)) (mul binary32 s8r ybr) in
+    let s5i = add binary32 (add binary32 f0i (mul binary32 s7i yar)) (mul binary32 s8i ybr) in
+    let s6r = add binary32 (mul binary32 s10i yai) (mul binary32 s9i ybi) in
+    let s6i = sub binary32 (neg (mul binary32 s10r yai)) (mul binary32 s9r ybi) in
+    let s11r = add binary32 (add binary32 f0r (mul binary32 s7r ybr)) (mul binary32 s8r yar) in
+    let s11i = add binary32 (add binary32 f0i (mul binary32 s7i ybr)) (mul binary32 s8i yar) in
+    let s12r = add binary32 (neg (mul binary32 s10i ybi)) (mul binary32 s9i yai) in
+    let s12i = sub binary32 (mul binary32 s10r ybi) (mul binary32 s9r yai) in
+    ( out0r
+    , out0i
+    , sub binary32 s5r s6r
+    , sub binary32 s5i s6i
+    , add binary32 s11r s12r
+    , add binary32 s11i s12i
+    , sub binary32 s11r s12r
+    , sub binary32 s11i s12i
+    , add binary32 s5r s6r
+    , add binary32 s5i s6i
+    )
+
+abbrev pub fftr_step32 :
+    (fpkr fpki fpnkr fpnki twr twi half : Float) → Float × Float × Float × Float
+fftr_step32 fpkr fpki fpnkr fpnki twr twi half =
+    let nfpnki = neg fpnki in
+    let f1kr = add binary32 fpkr fpnkr in
+    let f1ki = add binary32 fpki nfpnki in
+    let f2kr = sub binary32 fpkr fpnkr in
+    let f2ki = sub binary32 fpki nfpnki in
+    let tw = cmul32 f2kr f2ki twr twi in
+    ( mul binary32 (add binary32 f1kr tw.0) half
+    , mul binary32 (add binary32 f1ki tw.1) half
+    , mul binary32 (sub binary32 f1kr tw.0) half
+    , mul binary32 (sub binary32 tw.1 f1ki) half
+    )
+
+abbrev pub fftri_step32 :
+    (fkr fki fnkcr fnkci twr twi neg_one : Float) → Float × Float × Float × Float
+fftri_step32 fkr fki fnkcr fnkci twr twi neg_one =
+    let nfnkci = neg fnkci in
+    let fekr = add binary32 fkr fnkcr in
+    let feki = add binary32 fki nfnkci in
+    let tmpr = sub binary32 fkr fnkcr in
+    let tmpi = sub binary32 fki nfnkci in
+    let fok = cmul32 tmpr tmpi twr twi in
+    ( add binary32 fekr fok.0
+    , add binary32 feki fok.1
+    , sub binary32 fekr fok.0
+    , mul binary32 (sub binary32 feki fok.1) neg_one
+    )
+
+-- Exact Q15 (ℤ) SIMD lane specifications using Rattle's exact `wrap` & `floor_div`
+
+abbrev pub sround_q15_z : ℤ → ℤ
+sround_q15_z x = simd_i16.from_number (simd_i32.shr (simd_i32.add x (pos 16384)) (pos 15))
+
+abbrev pub smul_q15_z : ℤ → ℤ → ℤ
+smul_q15_z a b = sround_q15_z (simd_i32.mul (simd_i32.from_number a) (simd_i32.from_number b))
+
+abbrev pub cmul_q15_z : ℤ → ℤ → ℤ → ℤ → ℤ × ℤ
+cmul_q15_z ar ai br bi =
+    let a32r = simd_i32.from_number ar in
+    let a32i = simd_i32.from_number ai in
+    let b32r = simd_i32.from_number br in
+    let b32i = simd_i32.from_number bi in
+    ( sround_q15_z (simd_i32.sub (simd_i32.mul a32r b32r) (simd_i32.mul a32i b32i))
+    , sround_q15_z (simd_i32.add (simd_i32.mul a32r b32i) (simd_i32.mul a32i b32r))
+    )
+
+abbrev pub bfly2_q15_z : (f0r f0i f1r f1i twr twi : ℤ) → ℤ × ℤ × ℤ × ℤ
+bfly2_q15_z f0r f0i f1r f1i twr twi =
+    let s0r = smul_q15_z f0r (pos 16383) in
+    let s0i = smul_q15_z f0i (pos 16383) in
+    let s1r = smul_q15_z f1r (pos 16383) in
+    let s1i = smul_q15_z f1i (pos 16383) in
+    let t = cmul_q15_z s1r s1i twr twi in
+    ( simd_i16.add s0r t.0
+    , simd_i16.add s0i t.1
+    , simd_i16.sub s0r t.0
+    , simd_i16.sub s0i t.1
+    )
+
+abbrev pub bfly4_q15_z :
+    (f0r f0i f1r f1i f2r f2i f3r f3i tw1r tw1i tw2r tw2i tw3r tw3i : ℤ)
+    → Bool
+    → ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ × ℤ
+bfly4_q15_z f0r f0i f1r f1i f2r f2i f3r f3i tw1r tw1i tw2r tw2i tw3r tw3i inverse =
+    let d0r = smul_q15_z f0r (pos 8191) in
+    let d0i = smul_q15_z f0i (pos 8191) in
+    let d1r = smul_q15_z f1r (pos 8191) in
+    let d1i = smul_q15_z f1i (pos 8191) in
+    let d2r = smul_q15_z f2r (pos 8191) in
+    let d2i = smul_q15_z f2i (pos 8191) in
+    let d3r = smul_q15_z f3r (pos 8191) in
+    let d3i = smul_q15_z f3i (pos 8191) in
+    let s0 = cmul_q15_z d1r d1i tw1r tw1i in
+    let s1 = cmul_q15_z d2r d2i tw2r tw2i in
+    let s2 = cmul_q15_z d3r d3i tw3r tw3i in
+    let s5r = simd_i16.sub d0r s1.0 in
+    let s5i = simd_i16.sub d0i s1.1 in
+    let fpr = simd_i16.add d0r s1.0 in
+    let fpi = simd_i16.add d0i s1.1 in
+    let s3r = simd_i16.add s0.0 s2.0 in
+    let s3i = simd_i16.add s0.1 s2.1 in
+    let s4r = simd_i16.sub s0.0 s2.0 in
+    let s4i = simd_i16.sub s0.1 s2.1 in
+    let out0r = simd_i16.add fpr s3r in
+    let out0i = simd_i16.add fpi s3i in
+    let out2r = simd_i16.sub fpr s3r in
+    let out2i = simd_i16.sub fpi s3i in
+    let out1r = cond inverse (simd_i16.sub s5r s4i) (simd_i16.add s5r s4i) in
+    let out1i = cond inverse (simd_i16.add s5i s4r) (simd_i16.sub s5i s4r) in
+    let out3r = cond inverse (simd_i16.add s5r s4i) (simd_i16.sub s5r s4i) in
+    let out3i = cond inverse (simd_i16.sub s5i s4r) (simd_i16.add s5i s4r) in
+    (out0r, out0i, out1r, out1i, out2r, out2i, out3r, out3i)
