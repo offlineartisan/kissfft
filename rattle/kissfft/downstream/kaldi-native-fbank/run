@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+DEMO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+WORK="$DEMO_DIR/work"
+# Reuse the Python venv with numpy (or system python3 if numpy is installed)
+PY="python3"
+if ! python3 -c "import numpy" 2>/dev/null; then
+    PY="$DEMO_DIR/../../../tomopy_libtomo/downstream/tomopy/work/venv/bin/python"
+fi
+
+if [[ ! -x "$WORK/build-rattle/bin/bench-knf" ]]; then
+    "$DEMO_DIR/build"
+fi
+
+if [[ ! -d "$WORK/data/LibriSpeech/test-clean" ]]; then
+    "$DEMO_DIR/fetch" --with-data
+fi
+
+"$PY" "$DEMO_DIR/bench_knf.py" "$@"

@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+DEMO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+WORK="$DEMO_DIR/work"
+KNF_DIR="$WORK/kaldi-native-fbank"
+KNF_TAG="v1.24.0"
+KNF_SHA="35c3c6ac94eac133c8accd1f8a49f05baee550fa"
+
+KISS_SHA="febd4caeed32e33ad8b2e0bb5ea77542c40f18ec"
+KISS_ZIP="$WORK/kissfft-${KISS_SHA}.zip"
+KISS_SHA256="497103e664168ebe39580b757adbe616f6cf85a16572af581ca7bc42d0ab13fd"
+
+DATA_DIR="$WORK/data"
+TARBALL="$DATA_DIR/test-clean.tar.gz"
+# Official OpenSLR SLR12 LibriSpeech test-clean (5.4 h, 2,620 16 kHz utterances)
+SLR12_URL="https://www.openslr.org/resources/12/test-clean.tar.gz"
+
+mkdir -p "$WORK" "$DATA_DIR"
+
+if [[ ! -d "$KNF_DIR/.git" ]]; then
+    echo "Cloning kaldi-native-fbank @ $KNF_TAG..."
+    git clone --depth 1 --branch "$KNF_TAG" \
+        https://github.com/csukuangfj/kaldi-native-fbank.git "$KNF_DIR"
+fi
+ACTUAL_KNF="$(git -C "$KNF_DIR" rev-parse HEAD)"
+if [[ "$ACTUAL_KNF" != "$KNF_SHA" ]]; then
+    echo "ERROR: expected kaldi-native-fbank SHA $KNF_SHA, got $ACTUAL_KNF" >&2
+    exit 1
+fi
+echo "Verified kaldi-native-fbank @ $KNF_TAG ($ACTUAL_KNF)."
+
+if [[ ! -f "$KISS_ZIP" ]]; then
+    echo "Downloading KNF-pinned kissfft @ $KISS_SHA..."
+    curl -fL --retry 3 -o "$KISS_ZIP" \
+        "https://github.com/mborgerding/kissfft/archive/${KISS_SHA}.zip"
+fi
+echo "${KISS_SHA256}  ${KISS_ZIP}" | sha256sum -c -
+
+if [[ ! -d "$WORK/kissfft-stock" ]]; then
+    unzip -q -o "$KISS_ZIP" -d "$WORK"
+    mv "$WORK/kissfft-${KISS_SHA}" "$WORK/kissfft-stock"
+fi
+
+if [[ "${1:-}" == "--with-data" ]]; then
+    if [[ ! -d "$DATA_DIR/LibriSpeech/test-clean" ]]; then
+        if [[ ! -f "$TARBALL" ]]; then
+            echo "Downloading LibriSpeech test-clean ($SLR12_URL)..."
+            curl -fL --retry 3 -o "$TARBALL" "$SLR12_URL"
+        fi
+        tar -xzf "$TARBALL" -C "$DATA_DIR"
+    fi
+    echo "LibriSpeech test-clean SHA-256:"
+    sha256sum "$TARBALL" | tee "$DATA_DIR/test-clean.sha256"
+    echo "FLAC count: $(find "$DATA_DIR/LibriSpeech/test-clean" -name '*.flac' | wc -l)"
+fi
